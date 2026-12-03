@@ -25,12 +25,17 @@ from __future__ import annotations
 
 import logging
 import re
+from collections import OrderedDict
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from sales_hub_messaging.adapters.http_base import BaseHttpAdapter, _HttpError
+from sales_hub_messaging.adapters.http_base import (
+    BaseHttpAdapter,
+    _HttpError,
+    upload_timeout_s,
+)
 from sales_hub_messaging.config import BaleSafirSettings
 from sales_hub_messaging.domain.enums import Channel
 from sales_hub_messaging.domain.ports import (
@@ -45,6 +50,8 @@ from sales_hub_messaging.domain.ports import (
 logger = logging.getLogger(__name__)
 
 _PHONE_RE = re.compile(r"^98\d{10}$")
+
+FILE_ID_CACHE_MAX = 128  # سقف کش file_id (رفع باگ بی‌سقف بودن حافظهٔ worker)
 
 _ERROR_NAMES: dict[int, str] = {
     2: "InternalServerError",
@@ -99,7 +106,8 @@ class BaleSafirAdapter(MessagingAdapter, BaseHttpAdapter):
         self.capabilities = Capabilities(max_document_bytes=settings.max_document_mb * 1024 * 1024)
         # کش file_id در حافظهٔ worker: کلید = (مسیر، حجم، mtime) — ارسال مجدد با
         # file_id طبق مستند بله «بدون محدودیت حجم» و روش پیشنهادی خود بله است.
-        self._file_ids: dict[tuple[str, int, int], str] = {}
+        # LRU با سقف FILE_ID_CACHE_MAX (رفع باگ کش بی‌سقف):
+        self._file_ids: OrderedDict[tuple[str, int, int], str] = OrderedDict()
 
     # ------------------------------------------------------------------ sends
 
@@ -123,12 +131,17 @@ class BaleSafirAdapter(MessagingAdapter, BaseHttpAdapter):
         self.capabilities.check_document_size(stat.st_size)
         cache_key = (str(file_path), stat.st_size, stat.st_mtime_ns)
         file_id = self._file_ids.get(cache_key)
+        if file_id is not None:
+            self._file_ids.move_to_end(cache_key)  # LRU: تازه‌ترین در انتها
         if file_id is None:
             try:
                 async with file_path.open("rb") as fh:
                     upload = await self._post(
                         "api/v3/upload_file",
                         files={"file": (file_path.name, fh, "application/pdf")},
+                        # سقف مستند سفیر تا ۵۰۰MB است؛ timeout باید با حجم فایل
+                        # کشیده شود (رفع باگ timeout ثابت → UNKNOWN غیرضروری):
+                        timeout_s=upload_timeout_s(stat.st_size, base_s=60.0),
                     )
             except UnknownSendError as exc:
                 # timeout روی upload پیامی نمی‌فرستد؛ آپلود مجدد بی‌خطر است.
@@ -138,6 +151,8 @@ class BaleSafirAdapter(MessagingAdapter, BaseHttpAdapter):
                 ) from exc
             file_id = _upload_file_id(upload)
             self._file_ids[cache_key] = file_id
+            while len(self._file_ids) > FILE_ID_CACHE_MAX:
+                self._file_ids.popitem(last=False)  # حذف قدیمی‌ترین (LRU)
             logger.info("safir file uploaded file_name=%s file_id=%s", file_path.name, file_id[:12])
         message: dict[str, Any] = {"file_id": file_id}
         if caption:
@@ -155,6 +170,43 @@ class BaleSafirAdapter(MessagingAdapter, BaseHttpAdapter):
         (``python -m sales_hub_messaging probe --channel bale_safir --to 09… --text "تست"``).
         """
         return bool(self._bot_id)
+
+    async def verify_credentials(self) -> tuple[bool, str]:
+        """تأیید api-access-key سفیر با «ارسال به شمارهٔ تستی نامعتبر».
+
+        سفیر getMe ندارد؛ به‌جای آن یک پیام به شمارهٔ فرضی ``989000000000``
+        ارسال می‌شود (هیچ پیام واقعی تحویل نمی‌شود):
+          * خطای InvalidPhone(8)/InvalidInput(4) ⇒ اعتبارنامه معتبر است
+            (به منطق کسب‌وکارِ سرویس رسیده‌ایم، نه لایهٔ احراز هویت)؛
+          * خطای HTTP 401/403 ⇒ کلید اشتباه است؛
+          * هر خطای دیگر ⇒ ناموفق با جزئیات.
+        """
+        probe_body = {
+            "bot_id": self._bot_id,
+            "phone_number": "989000000000",
+            "message_data": {"message": {"text": "connection-verify"}},
+            "request_id": f"verify-{uuid4()}",
+        }
+        try:
+            await self._post("api/v3/send_message", json=probe_body)
+        except _HttpError as exc:
+            http_body = exc.body or {}
+            error_data = http_body.get("error_data")
+            if exc.status_code in (401, 403):
+                return False, f"api-access-key نامعتبر است (HTTP {exc.status_code})"
+            if error_data:
+                code = (error_data[0] if isinstance(error_data, list) else error_data).get("code")
+                if code in (4, 8, 17):
+                    return (
+                        True,
+                        "کلید سفیر معتبر است (به منطق سرویس رسید؛ شمارهٔ تستی با "
+                        f"خطای {code} رد شد که مورد انتظار است)",
+                    )
+            return False, f"تأیید ناموفق: HTTP {exc.status_code}: {exc}"
+        except Exception as exc:  # noqa: BLE001
+            return False, f"تأیید ناموفق: {exc}"
+        # پاسخ موفق برای شمارهٔ فرضی غیرمنتظره است ولی اعتبار کلید را نشان می‌دهد:
+        return True, "کلید سفیر معتبر است (پاسخ موفق برای شمارهٔ تستی)"
 
     # ---------------------------------------------------------------- helpers
 
