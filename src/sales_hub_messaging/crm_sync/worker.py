@@ -1,0 +1,142 @@
+"""CrmSyncWorker — صف مستقل همگام‌سازی سابقه با پیام‌گستر.
+
+⚠️ قاعدهٔ طلایی (FR-036 / AT-12):
+این worker فقط جدول ``crm_activity_sync`` را می‌بیند. اگر ثبت BusinessNote
+خطا بدهد، همین صف با backoff تلاش می‌کند؛ «ارسال پیام» هرگز تکرار نمی‌شود.
+خطاهای قطعی SOAP پس از اتمام سقف تلاش به NEEDS_REVIEW می‌روند (هشدار اپراتور).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import random
+from typing import Any
+
+import asyncpg
+
+from sales_hub_messaging.config import Settings
+from sales_hub_messaging.crm.payamgostar import (
+    PayamgostarCrmGateway,
+    render_business_note,
+)
+from sales_hub_messaging.domain.ports import CrmError
+
+logger = logging.getLogger(__name__)
+
+CLAIM_SQL = """
+WITH due AS (
+    SELECT s.id
+    FROM crm_activity_sync s
+    WHERE s.status = 'PENDING' AND s.next_attempt_at <= now()
+    ORDER BY s.next_attempt_at, s.id
+    LIMIT $2
+    FOR UPDATE OF s SKIP LOCKED
+)
+UPDATE crm_activity_sync s
+SET status = 'SYNCING', claimed_at = now(), claimed_by = $1,
+    attempt_count = s.attempt_count + 1, updated_at = now()
+FROM due
+WHERE s.id = due.id
+RETURNING s.id, s.target_id, s.idempotency_key, s.crm_identity_id,
+          s.payload, s.attempt_count, s.max_attempts
+"""
+
+
+class CrmSyncWorker:
+    def __init__(
+        self, pool: asyncpg.Pool, gateway: PayamgostarCrmGateway, settings: Settings
+    ) -> None:
+        self._pool = pool
+        self._gateway = gateway
+        self._settings = settings
+        self._worker_id = f"crm-{id(self):x}"
+        self._stopping = asyncio.Event()
+
+    async def run_forever(self) -> None:
+        logger.info("crm-sync worker started worker=%s", self._worker_id)
+        while not self._stopping.is_set():
+            try:
+                rows = await self._claim()
+            except Exception:
+                logger.exception("claim در crm-sync ناموفق")
+                rows = []
+            if not rows:
+                await asyncio.sleep(self._settings.worker.poll_interval_s)
+                continue
+            for row in rows:
+                await self._process(row)
+        logger.info("crm-sync worker stopped")
+
+    async def stop(self) -> None:
+        self._stopping.set()
+
+    # --------------------------------------------------------------------
+
+    async def _claim(self) -> list[asyncpg.Record]:
+        async with self._pool.acquire() as conn:
+            rows = await conn.fetch(
+                CLAIM_SQL, self._worker_id, self._settings.worker.batch_size
+            )
+            return list(rows)
+
+    async def _process(self, row: asyncpg.Record) -> None:
+        payload: dict[str, Any] = _loads(row["payload"])
+        subject, content = render_business_note(payload)
+        try:
+            crm_id = await self._gateway.save_business_note(
+                identity_id=row["crm_identity_id"],
+                subject=subject,
+                content=content,
+                dedup_marker=payload.get("marker"),
+            )
+        except CrmError as exc:
+            await self._on_error(row, exc)
+        else:
+            async with self._pool.acquire() as conn:
+                await conn.execute(
+                    "UPDATE crm_activity_sync SET status='SYNCED', crm_note_id=$2, "
+                    "done_at=now(), last_error=NULL, updated_at=now() WHERE id=$1",
+                    row["id"],
+                    crm_id,
+                )
+            logger.info("crm synced target=%s crm_id=%s", row["target_id"], crm_id)
+
+    async def _on_error(self, row: asyncpg.Record, exc: CrmError) -> None:
+        attempt, max_attempts = row["attempt_count"], row["max_attempts"]
+        async with self._pool.acquire() as conn:
+            if not exc.transient or attempt >= max_attempts:
+                # خطای قطعی یا اتمام سقف تلاش → بازبینی انسانی (NOT auto)
+                await conn.execute(
+                    "UPDATE crm_activity_sync SET status='NEEDS_REVIEW', "
+                    "last_error=$2, updated_at=now() WHERE id=$1",
+                    row["id"],
+                    f"{exc.code}: {exc}",
+                )
+                logger.error(
+                    "crm sync NEEDS_REVIEW target=%s code=%s", row["target_id"], exc.code
+                )
+                return
+            w = self._settings.worker
+            delay = min(w.backoff_cap_s, w.backoff_base_s * (w.backoff_factor ** (attempt - 1)))
+            delay *= 1 + w.jitter * random.random()
+            await conn.execute(
+                "UPDATE crm_activity_sync SET status='PENDING', next_attempt_at="
+                "now() + ($2 || ' seconds')::interval, last_error=$3, "
+                "claimed_at=NULL, claimed_by=NULL, updated_at=now() WHERE id=$1",
+                row["id"],
+                round(delay, 3),
+                f"{exc.code}: {exc}",
+            )
+            logger.warning(
+                "crm sync retry target=%s attempt=%s/%s delay=%.1fs code=%s",
+                row["target_id"], attempt, max_attempts, delay, exc.code,
+            )
+
+
+def _loads(value: str | dict) -> dict[str, Any]:
+    import json
+
+    if isinstance(value, dict):
+        return value
+    return json.loads(value)
