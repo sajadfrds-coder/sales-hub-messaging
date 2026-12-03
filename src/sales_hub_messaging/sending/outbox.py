@@ -1,0 +1,594 @@
+"""Outbox — صف پایدار ارسال مبتنی بر PostgreSQL (الگوی Transactional Outbox).
+
+چرا صف در DB و نه Redis؟ چون «ایجاد درخواست»، «آیتم‌های ارسال» و «آیتم
+همگام‌سازی CRM» باید در یک تراکنش اتمی ثبت شوند تا در هیچ شرایطی نتیجهٔ
+ارسال بدون مسئول CRM sync گم نشود. چند Worker هم‌زمان با
+``FOR UPDATE SKIP LOCKED`` بدون قفل‌شدگی کار می‌کنند.
+"""
+
+from __future__ import annotations
+
+import json
+import secrets
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Any
+
+import asyncpg
+
+from sales_hub_messaging import security
+from sales_hub_messaging.domain.enums import (
+    Channel,
+    ConsentEventType,
+    ItemStatus,
+    RequestStatus,
+)
+
+
+class InvalidTargetError(ValueError):
+    """مقصد انتخابی مجاز نیست (هویت/verify/رضایت نامعتبر)."""
+
+    def __init__(self, contact_id: str, reason: str) -> None:
+        super().__init__(f"contact {contact_id}: {reason}")
+        self.contact_id = contact_id
+        self.reason = reason
+
+
+@dataclass(slots=True)
+class TargetIn:
+    platform: Channel
+    contact_id: str
+
+
+@dataclass(slots=True)
+class FileIn:
+    document_version_id: str
+    storage_key: str
+    file_name: str
+    size_bytes: int
+
+
+def new_ref_code() -> str:
+    return f"SH-{secrets.token_hex(4).upper()}"
+
+
+# --------------------------------------------------------------------------- contacts
+
+
+async def register_contact(
+    pool: asyncpg.Pool,
+    *,
+    crm_identity_id: str,
+    platform: Channel,
+    handle: str,
+    handle_type: str = "chat_id",
+    source: str = "crm_import",
+    verify: bool = False,
+) -> str:
+    """ثبت/به‌روزرسانی شناسهٔ ارتباطی مشتری — idempotent بر اساس (platform, handle)."""
+    handle_hash = security.lookup_hash(handle)
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            INSERT INTO customer_messenger_contacts
+                (crm_identity_id, platform, handle_type, handle_encrypted,
+                 handle_hash, status, source, verified_at)
+            VALUES ($1, $2, $3, $4, $5, $6, $7,
+                    CASE WHEN $6 = 'VERIFIED' THEN now() END)
+            ON CONFLICT (platform, handle_hash) DO UPDATE
+                SET crm_identity_id = EXCLUDED.crm_identity_id,
+                    status = EXCLUDED.status,
+                    verified_at = COALESCE(customer_messenger_contacts.verified_at,
+                                           EXCLUDED.verified_at),
+                    updated_at = now()
+            RETURNING id
+            """,
+            crm_identity_id,
+            platform.value,
+            handle_type,
+            security.encrypt(handle),
+            handle_hash,
+            "VERIFIED" if verify else "PENDING",
+            source,
+        )
+        return row["id"]
+
+
+async def record_consent(
+    pool: asyncpg.Pool, contact_id: str, event: ConsentEventType, source: str | None = None
+) -> None:
+    """ثبت رخداد رضایت/لغو (append-only) و به‌روزرسانی وضعیت جاری."""
+    async with pool.acquire() as conn, conn.transaction():
+        await conn.execute(
+            """
+                INSERT INTO consent_events (contact_id, event_type, source)
+                VALUES ($1, $2, $3)
+                """,
+            contact_id,
+            event.value,
+            source,
+        )
+        if event is ConsentEventType.REVOKED or event is ConsentEventType.BLOCKED:
+            await conn.execute(
+                "UPDATE customer_messenger_contacts "
+                "SET consent_status='REVOKED', status='BLOCKED', updated_at=now() "
+                "WHERE id=$1",
+                contact_id,
+            )
+        else:
+            await conn.execute(
+                "UPDATE customer_messenger_contacts "
+                "SET consent_status='GRANTED', updated_at=now() WHERE id=$1",
+                contact_id,
+            )
+
+
+# --------------------------------------------------------------------------- requests
+
+
+async def create_send_request(
+    pool: asyncpg.Pool,
+    *,
+    idempotency_key: str,
+    crm_identity_id: str,
+    message_text: str,
+    files: Sequence[FileIn],
+    targets: Sequence[TargetIn],
+    created_by: str,
+    crm_opportunity_id: str | None = None,
+    queue_now: bool = True,
+) -> tuple[str, bool]:
+    """ایجاد درخواست + آیتم‌های صف در یک تراکنش.
+
+    idempotent: اگر کلید تکراری باشد، شناسهٔ درخواست موجود برگردانده می‌شود
+    و هیچ ردیف جدیدی ساخته نمی‌شود (FR-028 / AT-09).
+    """
+    async with pool.acquire() as conn, conn.transaction():
+        inserted = await conn.fetchrow(
+            """
+                INSERT INTO send_requests
+                    (idempotency_key, crm_identity_id, crm_opportunity_id,
+                     message_text, created_by, status)
+                VALUES ($1, $2, $3, $4, $5, $6)
+                ON CONFLICT (idempotency_key) DO NOTHING
+                RETURNING id
+                """,
+            idempotency_key,
+            crm_identity_id,
+            crm_opportunity_id,
+            message_text,
+            created_by,
+            "QUEUED" if queue_now else "DRAFT",
+        )
+        if inserted is None:  # تکراری → درخواست موجود را برگردان
+            existing = await conn.fetchrow(
+                "SELECT id FROM send_requests WHERE idempotency_key=$1",
+                idempotency_key,
+            )
+            return existing["id"], False
+
+        request_id: str = inserted["id"]
+
+        # اعتبارسنجی مقصدها: مالکیت هویت + وضعیت verified + رضایت فعال (FR-021)
+        for target in targets:
+            contact = await conn.fetchrow(
+                """
+                    SELECT platform, status, consent_status
+                    FROM customer_messenger_contacts WHERE id = $1
+                    """,
+                target.contact_id,
+            )
+            if contact is None:
+                raise InvalidTargetError(target.contact_id, "مقصد یافت نشد.")
+            if contact["platform"] != target.platform.value:
+                raise InvalidTargetError(target.contact_id, "پلتفرم مقصد هم‌خوان نیست.")
+            if contact["status"] != "VERIFIED":
+                raise InvalidTargetError(
+                    target.contact_id, "مقصد هنوز verify نشده است."
+                )
+            if contact["consent_status"] != "GRANTED":
+                raise InvalidTargetError(
+                    target.contact_id, "رضایت ارتباطی معتبر نیست (Start/اجازه)."
+                )
+
+        for seq, file in enumerate(files, start=1):
+            await conn.execute(
+                """
+                    INSERT INTO send_request_items
+                        (request_id, document_version_id, storage_key,
+                         file_name, size_bytes, seq)
+                    VALUES ($1, $2, $3, $4, $5, $6)
+                    """,
+                request_id,
+                file.document_version_id,
+                file.storage_key,
+                file.file_name,
+                file.size_bytes,
+                seq,
+            )
+
+        for target in targets:
+            target_row = await conn.fetchrow(
+                """
+                    INSERT INTO send_request_targets (request_id, contact_id, platform)
+                    VALUES ($1, $2, $3)
+                    ON CONFLICT (request_id, contact_id) DO UPDATE SET platform=$3
+                    RETURNING id
+                    """,
+                request_id,
+                target.contact_id,
+                target.platform.value,
+            )
+            target_id = target_row["id"]
+
+            for seq, file in enumerate(files, start=1):
+                # متن پیام روی اولین فایل می‌نشیند؛ فایل‌های بعدی عنوان بخش دارند.
+                ref = new_ref_code()
+                caption = (
+                    f"{message_text}\n(کد پیگیری: {ref})"
+                    if seq == 1
+                    else f"بخش {seq} از {len(files)} — {file.file_name}\n(کد پیگیری: {ref})"
+                )
+                await conn.execute(
+                    """
+                        INSERT INTO send_target_items
+                            (request_id, target_id, request_item_id, platform, kind,
+                             caption, file_name, storage_key, size_bytes, ref_code, status)
+                        SELECT $1, $2, i.id, $3, 'document', $4, $5, $6, $7, $8, $9
+                        FROM send_request_items i
+                        WHERE i.request_id = $1 AND i.document_version_id = $10
+                        ON CONFLICT (target_id, request_item_id) DO NOTHING
+                        """,
+                    request_id,
+                    target_id,
+                    target.platform.value,
+                    caption,
+                    file.file_name,
+                    file.storage_key,
+                    file.size_bytes,
+                    ref,
+                    ItemStatus.PENDING.value,
+                    file.document_version_id,
+                )
+        return request_id, True
+
+
+async def confirm_send_request(pool: asyncpg.Pool, request_id: str) -> None:
+    """تأیید صریح کارشناس → آمادهٔ صف (FR-026)."""
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE send_requests SET status='QUEUED', updated_at=now() "
+            "WHERE id=$1 AND status='DRAFT'",
+            request_id,
+        )
+
+
+# ------------------------------------------------------------------------------ claim
+
+
+async def claim_due_items(
+    pool: asyncpg.Pool, channels: Sequence[Channel], worker_id: str, limit: int
+) -> list[asyncpg.Record]:
+    """برداشت اتمی آیتم‌های سررسیدشده برای یک worker.
+
+    * ``FOR UPDATE OF s SKIP LOCKED`` → دو worker هرگز یک آیتم را نمی‌گیرند.
+    * بررسی «رضایت» در لحظهٔ claim تکرار می‌شود؛ اگر مشتری بین ثبت درخواست و
+      ارسال، رضایت خود را لغو کرده باشد، آیتم هرگز claim نمی‌شود و بعداً
+      توسط reaper به CANCELLED تبدیل می‌شود.
+    """
+    platforms = [ch.value for ch in channels]
+    async with pool.acquire() as conn:
+        return list(
+            await conn.fetch(
+                """
+                WITH due AS (
+                    SELECT s.id
+                    FROM send_target_items s
+                    JOIN send_request_targets t ON t.id = s.target_id
+                    JOIN customer_messenger_contacts c ON c.id = t.contact_id
+                    WHERE s.status = 'PENDING'
+                      AND s.next_attempt_at <= now()
+                      AND s.platform = ANY($1::text[])
+                      AND c.status = 'VERIFIED'
+                      AND c.consent_status = 'GRANTED'
+                    ORDER BY s.next_attempt_at, s.id
+                    LIMIT $3
+                    FOR UPDATE OF s SKIP LOCKED
+                )
+                UPDATE send_target_items sti
+                SET status = 'SENDING',
+                    claimed_at = now(),
+                    claimed_by = $2,
+                    attempt_count = sti.attempt_count + 1,
+                    updated_at = now()
+                FROM send_request_targets t, customer_messenger_contacts c, due
+                WHERE sti.id = due.id
+                  AND t.id = sti.target_id
+                  AND c.id = t.contact_id
+                RETURNING sti.id, sti.request_id, sti.target_id, sti.platform,
+                          sti.kind, sti.caption, sti.file_name, sti.storage_key,
+                          sti.size_bytes, sti.ref_code, sti.attempt_count,
+                          c.handle_encrypted
+                """,
+                platforms,
+                worker_id,
+                limit,
+            )
+        )
+
+
+# ------------------------------------------------------------------------ transitions
+
+
+async def record_attempt(
+    pool: asyncpg.Pool,
+    *,
+    sti_id: str,
+    attempt_no: int,
+    channel: str,
+    outcome: str,
+    error_class: str | None,
+    error_code: str | None,
+    retry_after_s: int | None,
+    latency_ms: int,
+    started_at: datetime,
+    detail: dict[str, Any] | None = None,
+) -> None:
+    """ثبت append-only هر فراخوانی API (FR-033)."""
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """
+            INSERT INTO delivery_attempts
+                (sti_id, attempt_no, channel, outcome, error_class, error_code,
+                 retry_after_s, latency_ms, detail, started_at, finished_at)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, now())
+            """,
+            sti_id,
+            attempt_no,
+            channel,
+            outcome,
+            error_class,
+            error_code,
+            retry_after_s,
+            latency_ms,
+            json.dumps(detail or {}, ensure_ascii=False),
+            started_at,
+        )
+
+
+async def schedule_retry(
+    pool: asyncpg.Pool, sti_id: str, *, code: str, delay_s: float, retry_after_s: int | None
+) -> None:
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """
+            UPDATE send_target_items
+            SET status = 'PENDING',
+                next_attempt_at = now() + ($2 || ' seconds')::interval,
+                claimed_at = NULL, claimed_by = NULL,
+                last_error_class = 'transient', last_error_code = $3,
+                last_retry_after_s = $4, updated_at = now()
+            WHERE id = $1
+            """,
+            sti_id,
+            round(delay_s, 3),
+            code,
+            retry_after_s,
+        )
+
+
+async def finalize_item(
+    pool: asyncpg.Pool,
+    sti_id: str,
+    *,
+    status: ItemStatus,
+    external_message_id: str | None,
+    error_class: str | None,
+    error_code: str | None,
+) -> None:
+    """نهایی‌سازی آیتم (ACCEPTED/FAILED/UNKNOWN) و در صورت بسته‌شدن مقصد،
+    ساخت ردیف «همگام‌سازی CRM» — دقیقاً یک‌بار برای هر مقصد (UNIQUE target_id).
+    """
+    async with pool.acquire() as conn, conn.transaction():
+        await conn.execute(
+            """
+                UPDATE send_target_items
+                SET status = $2,
+                    external_message_id = COALESCE($3, external_message_id),
+                    sent_at = CASE WHEN $2 = 'ACCEPTED' THEN now() ELSE sent_at END,
+                    finalized_at = now(),
+                    claimed_at = NULL, claimed_by = NULL,
+                    last_error_class = $4,
+                    last_error_code = $5,
+                    updated_at = now()
+                WHERE id = $1
+                """,
+            sti_id,
+            status.value,
+            external_message_id,
+            error_class,
+            error_code,
+        )
+        target_id = await conn.fetchval(
+            "SELECT target_id FROM send_target_items WHERE id=$1", sti_id
+        )
+        await _maybe_create_crm_sync(conn, target_id)
+
+
+async def _maybe_create_crm_sync(conn: asyncpg.Connection, target_id: str) -> None:
+    """اگر همهٔ فایل‌های مقصد به وضعیت پایانی رسیده باشند، صف CRM ساخته می‌شود.
+
+    ⚠️ قاعدهٔ طلایی (FR-036): این ردیف «نتیجهٔ ارسال» را ثبت می‌کند؛ اگر ثبت
+    در پیام‌گستر خطا بدهد، فقط همین صف retry می‌شود و پیام مجدداً ارسال نمی‌شود.
+    """
+    open_items = await conn.fetchval(
+        "SELECT count(*) FROM send_target_items "
+        "WHERE target_id=$1 AND status IN ('PENDING','SENDING')",
+        target_id,
+    )
+    if open_items:
+        return
+
+    info = await conn.fetchrow(
+        """
+        SELECT t.id AS target_id, t.platform, r.id AS request_id,
+               r.idempotency_key, r.crm_identity_id, r.crm_opportunity_id,
+               r.message_text, r.created_by
+        FROM send_request_targets t
+        JOIN send_requests r ON r.id = t.request_id
+        WHERE t.id = $1
+        """,
+        target_id,
+    )
+    items = await conn.fetch(
+        """
+        SELECT file_name, ref_code, status, external_message_id, size_bytes
+        FROM send_target_items WHERE target_id=$1 ORDER BY created_at, id
+        """,
+        target_id,
+    )
+
+    target_status = (
+        "COMPLETED"
+        if all(i["status"] == "ACCEPTED" for i in items)
+        else ("UNKNOWN" if any(i["status"] == "UNKNOWN" for i in items) else "FAILED")
+    )
+    await conn.execute(
+        "UPDATE send_request_targets SET status=$2 WHERE id=$1",
+        target_id,
+        target_status,
+    )
+
+    # وضعیت کل درخواست
+    all_targets = await conn.fetch(
+        "SELECT status FROM send_request_targets WHERE request_id=$1",
+        info["request_id"],
+    )
+    statuses = [t["status"] for t in all_targets]
+    if all(s == "COMPLETED" for s in statuses):
+        request_status = RequestStatus.COMPLETED.value
+    elif any(s == "COMPLETED" for s in statuses):
+        request_status = RequestStatus.PARTIAL.value
+    elif any(s == "UNKNOWN" for s in statuses):
+        request_status = RequestStatus.PROCESSING.value
+    else:
+        request_status = RequestStatus.FAILED.value
+    await conn.execute(
+        "UPDATE send_requests SET status=$2, updated_at=now() WHERE id=$1",
+        info["request_id"],
+        request_status,
+    )
+
+    payload = {
+        "event": "send_target_result",
+        "generated_at": datetime.now(UTC).isoformat(),
+        "crm_identity_id": info["crm_identity_id"],
+        "crm_opportunity_id": info["crm_opportunity_id"],
+        "platform": info["platform"],
+        "message_text": info["message_text"],
+        "created_by": info["created_by"],
+        "request_idempotency_key": info["idempotency_key"],
+        "result": target_status,
+        "files": [
+            {
+                "name": i["file_name"],
+                "ref_code": i["ref_code"],
+                "status": i["status"],
+                "external_message_id": i["external_message_id"],
+                "size_bytes": i["size_bytes"],
+            }
+            for i in items
+        ],
+    }
+    marker = f"SH:{target_id[:8]}"
+    await conn.execute(
+        """
+        INSERT INTO crm_activity_sync
+            (target_id, idempotency_key, crm_identity_id, payload)
+        VALUES ($1, $2, $3, $4::jsonb)
+        ON CONFLICT (target_id) DO NOTHING
+        """,
+        target_id,
+        f"target:{target_id}",
+        info["crm_identity_id"],
+        json.dumps({"marker": marker, **payload}, ensure_ascii=False),
+    )
+
+
+# ------------------------------------------------------------------------------ reaper
+
+
+async def requeue_stuck_items(pool: asyncpg.Pool, lease_s: int) -> int:
+    """آیتم‌های SENDING که Worker آن‌ها در زمان lease پاسخ نداده → UNKNOWN.
+
+    چون نمی‌دانیم درخواست به API رسیده یا نه، محافظه‌کارانه UNKNOWN
+    ثبت می‌شود (نه PENDING) تا ارسال مجدد خودکار رخ ندهد (FR-032).
+    """
+    async with pool.acquire() as conn, conn.transaction():
+        stuck = await conn.fetch(
+            """
+                UPDATE send_target_items
+                SET status='UNKNOWN', finalized_at=now(),
+                    last_error_class='unknown', last_error_code='worker_lost',
+                    claimed_at=NULL, claimed_by=NULL, updated_at=now()
+                WHERE status='SENDING' AND claimed_at < now() - ($1||' seconds')::interval
+                RETURNING id, target_id
+                """,
+            lease_s,
+        )
+        for row in stuck:
+            await _maybe_create_crm_sync(conn, row["target_id"])
+        return len(stuck)
+
+
+async def cancel_items_for_revoked_contacts(pool: asyncpg.Pool) -> int:
+    """سپردن آیتم‌های PENDING مشتریانی که رضایتشان لغو شده → CANCELLED."""
+    async with pool.acquire() as conn:
+        result = await conn.execute(
+            """
+            UPDATE send_target_items sti
+            SET status='CANCELLED', finalized_at=now(),
+                last_error_class='permanent', last_error_code='consent_revoked',
+                updated_at=now()
+            FROM send_request_targets t, customer_messenger_contacts c
+            WHERE sti.target_id = t.id AND c.id = t.contact_id
+              AND sti.status = 'PENDING'
+              AND (c.consent_status <> 'GRANTED' OR c.status <> 'VERIFIED')
+            """
+        )
+        return int(result.split()[-1])
+
+
+# ------------------------------------------------------------------------------ reads
+
+
+async def get_request_view(pool: asyncpg.Pool, request_id: str) -> dict[str, Any] | None:
+    """نمای تجمعی برای API (نمونهٔ ۱۱.۲ سند)."""
+    async with pool.acquire() as conn:
+        request = await conn.fetchrow("SELECT * FROM send_requests WHERE id=$1", request_id)
+        if request is None:
+            return None
+        targets = await conn.fetch(
+            """
+            SELECT t.id, t.platform, t.status,
+                   (SELECT count(*) FROM send_target_items i
+                     WHERE i.target_id = t.id AND i.status IN ('PENDING','SENDING')
+                   ) AS open_items
+            FROM send_request_targets t WHERE t.request_id=$1 ORDER BY t.created_at
+            """,
+            request_id,
+        )
+        return {
+            "request_id": str(request["id"]),
+            "status": request["status"],
+            "created_at": request["created_at"].isoformat(),
+            "targets": [
+                {
+                    "platform": t["platform"],
+                    "status": t["status"],
+                    "open_items": t["open_items"],
+                }
+                for t in targets
+            ],
+        }
