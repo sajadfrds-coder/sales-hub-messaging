@@ -19,11 +19,17 @@
 
 from __future__ import annotations
 
+import logging
+from collections import OrderedDict
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from sales_hub_messaging.adapters.http_base import BaseHttpAdapter, _HttpError
+from sales_hub_messaging.adapters.http_base import (
+    BaseHttpAdapter,
+    _HttpError,
+    upload_timeout_s,
+)
 from sales_hub_messaging.config import BaleSettings
 from sales_hub_messaging.domain.enums import Channel
 from sales_hub_messaging.domain.ports import (
@@ -34,7 +40,10 @@ from sales_hub_messaging.domain.ports import (
     TransientSendError,
 )
 
+logger = logging.getLogger(__name__)
+
 MAX_TEXT_CHARS = 4096  # مستند رسمی: text بین ۱ تا ۴۰۹۶ کاراکتر
+FILE_ID_CACHE_MAX = 128  # سقف کش file_id (رفع باگ بی‌سقف بودن حافظهٔ worker)
 
 
 class BaleAdapter(MessagingAdapter, BaseHttpAdapter):
@@ -51,7 +60,9 @@ class BaleAdapter(MessagingAdapter, BaseHttpAdapter):
         self._settings = settings
         self._business = settings.business_mode
         self._upload_client: BaseHttpAdapter | None = None
-        self._file_ids: dict[tuple[str, int, int], str] = {}  # کش file_id (حافظهٔ worker)
+        # کش file_id (حافظهٔ worker) — LRU با سقف FILE_ID_CACHE_MAX:
+        # رفع باگ «کش بی‌سقف» که در کارکرد طولانی worker به نشت حافظه می‌انجامید.
+        self._file_ids: OrderedDict[tuple[str, int, int], str] = OrderedDict()
         if settings.business_mode:
             # لاین معمولی برای bootstrap کردن file_id (API کسب‌وکاری فقط file_id می‌پذیرد)
             if not settings.upload_chat_id:
@@ -105,6 +116,7 @@ class BaleAdapter(MessagingAdapter, BaseHttpAdapter):
                     "sendDocument",
                     data={"chat_id": to, **({"caption": caption} if caption else {})},
                     files={"document": (file_path.name, fh, "application/pdf")},
+                    timeout_s=upload_timeout_s(stat.st_size),
                 )
             except _HttpError as exc:
                 raise _to_bale_error(exc) from exc
@@ -117,6 +129,17 @@ class BaleAdapter(MessagingAdapter, BaseHttpAdapter):
             return False
         return bool(body.get("ok"))
 
+    async def verify_credentials(self) -> tuple[bool, str]:
+        """تأیید توکن بله با getMe — بدون مصرف سهمیهٔ ارسال."""
+        try:
+            body = await self._post("getMe")
+        except Exception as exc:  # noqa: BLE001
+            return False, f"getMe ناموفق: {exc}"
+        result = body.get("result") or {}
+        username = result.get("username") or result.get("first_name") or "?"
+        lane = "کسب‌وکاری" if self._business else "معمولی"
+        return True, f"توکن بله معتبر است (بازو @{username} — لاین {lane})"
+
     # ------------------------------------------------------------------ helpers
 
     async def _bootstrap_file_id(self, file_path: Path, stat: Any) -> str:
@@ -125,10 +148,15 @@ class BaleAdapter(MessagingAdapter, BaseHttpAdapter):
         طبق مستند بله، ارسال مجدد با file_id «بدون محدودیت حجم» است و روش
         پیشنهادی خود بله است؛ file_id برای هر بازو یکتاست (بین بازوها منتقل
         نمی‌شود) و کش کلید آن بر اساس (مسیر، حجم، mtime) ساخته می‌شود.
+
+        رفع باگ حریم خصوصی: پیام bootstrap سابقاً در چت خودمان باقی می‌ماند؛
+        اکنون بلافاصله با ``deleteMessage`` (best-effort) پاک می‌شود تا PDF
+        مشتری در چت bootstrap ماندگار نشود.
         """
         cache_key = (str(file_path), stat.st_size, stat.st_mtime_ns)
         cached = self._file_ids.get(cache_key)
         if cached:
+            self._file_ids.move_to_end(cache_key)  # LRU: تازه‌ترین در انتها
             return cached
         assert self._upload_client is not None  # در __init__ تضمین شده است
         with file_path.open("rb") as fh:
@@ -137,6 +165,7 @@ class BaleAdapter(MessagingAdapter, BaseHttpAdapter):
                     "sendDocument",
                     data={"chat_id": self._settings.upload_chat_id},
                     files={"document": (file_path.name, fh, "application/pdf")},
+                    timeout_s=upload_timeout_s(stat.st_size),
                 )
             except _HttpError as exc:
                 raise _to_bale_error(exc) from exc
@@ -150,7 +179,14 @@ class BaleAdapter(MessagingAdapter, BaseHttpAdapter):
                 "bootstrap کردن file_id برای لاین کسب‌وکاری ممکن نشد.",
                 detail={"body": _strip_chat(body)},
             )
+        # پیام bootstrap را از چت خودمان پاک کن (best-effort) — PDF مشتری
+        # نباید در چت bootstrap ماندگار شود. خطای حذف فقط لاگ می‌شود.
+        await _delete_bootstrap_message(
+            self._upload_client, self._settings.upload_chat_id, result.get("message_id")
+        )
         self._file_ids[cache_key] = str(file_id)
+        while len(self._file_ids) > FILE_ID_CACHE_MAX:
+            self._file_ids.popitem(last=False)  # حذف قدیمی‌ترین (LRU)
         return str(file_id)
 
     @staticmethod
@@ -172,6 +208,30 @@ def _check_text_length(text: str, *, is_caption: bool = False) -> None:
         raise PermanentSendError(
             "bale_text_too_long",
             f"{field} {len(text)} کاراکتر است؛ سقف بله {MAX_TEXT_CHARS} کاراکتر است.",
+        )
+
+
+async def _delete_bootstrap_message(
+    client: BaseHttpAdapter, chat_id: str, message_id: Any
+) -> None:
+    """حذف best-effort پیام bootstrap از چت خودمان (رفع باگ باقی‌ماندن PDF).
+
+    ``deleteMessage`` ممکن است در هر نسخه/لاین در دسترس نباشد یا محدودیت
+    زمانی داشته باشد؛ به همین دلیل هر خطای آن فقط لاگ می‌شود و «هرگز»
+    روی نتیجهٔ ارسال اصلی اثر نمی‌گذارد.
+    """
+    if not message_id:
+        return
+    try:
+        await client._post(
+            "deleteMessage", data={"chat_id": chat_id, "message_id": str(message_id)}
+        )
+    except Exception as exc:  # noqa: BLE001 — عمداً best-effort است
+        logger.warning(
+            "حذف پیام bootstrap ناموفق بود (chat_id=%s): %s — PDF ممکن است در "
+            "چت bootstrap باقی مانده باشد؛ پاکسازی دوره‌ای چت را بررسی کنید.",
+            chat_id,
+            exc,
         )
 
 
