@@ -1,0 +1,216 @@
+"""آداپتور بله (Bot API رسمی — ساختار Tel­egram-مانند).
+
+* مستندات رسمی: https://docs.bale.ai  (فارسی)
+* ساخت بات: @BotFather داخل بله → https://ble.ir/botfather
+* Base URL معمولی:  https://tapi.bale.ai/bot{TOKEN}/{method}
+* Base URL کسب‌وکاری: https://tapi.bale.ai/business/bot{TOKEN}/{method}
+  برای اطلاع‌رسانی/ارسال انبوه با سهمیهٔ مستقل (شارژ حساب کسب‌وکار).
+  محدودیت نرخ API معمولی بله «تعاملی» و وابسته به تعامل کاربران با بازو است.
+  ⚠️ طبق مستند رسمی، API کسب‌وکاری محدودیت‌های زیر را دارد:
+    - ``chat_id`` فقط برای چت‌های خصوصی؛
+    - متدهای ارسال فایل «فقط file_id» را می‌پذیرند (نه multipart و نه URL).
+  بنابراین در حالت business، فایل یک‌بار از طریق لاین معمولی به
+  ``upload_chat_id`` (چت خصوصی خودتان) ارسال و ``file_id`` آن کش می‌شود.
+* سقف ارسال فایل: ۵۰MB (sendDocument) — طبق مستندات رسمی.
+* سقف متن sendMessage: ۴۰۹۶ کاراکتر — پیش از فراخوانی API اعمال می‌شود.
+* برای ارسال به «شماره موبایل» از سرویس سازمانی سفیر استفاده کنید:
+  ``adapters/bale_safir.py`` (docs.bale.ai/safir).
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from sales_hub_messaging.adapters.http_base import BaseHttpAdapter, _HttpError
+from sales_hub_messaging.config import BaleSettings
+from sales_hub_messaging.domain.enums import Channel
+from sales_hub_messaging.domain.ports import (
+    AdapterResult,
+    Capabilities,
+    MessagingAdapter,
+    PermanentSendError,
+    TransientSendError,
+)
+
+MAX_TEXT_CHARS = 4096  # مستند رسمی: text بین ۱ تا ۴۰۹۶ کاراکتر
+
+
+class BaleAdapter(MessagingAdapter, BaseHttpAdapter):
+    channel = Channel.BALE
+
+    def __init__(self, settings: BaleSettings) -> None:
+        if not settings.token:
+            raise ValueError("SHM_BALE__TOKEN تنظیم نشده است")
+        prefix = "business/bot" if settings.business_mode else "bot"
+        super().__init__(
+            base_url=f"{settings.base_url}/{prefix}{settings.token}",
+            proxy=settings.proxy,
+        )
+        self._settings = settings
+        self._business = settings.business_mode
+        self._upload_client: BaseHttpAdapter | None = None
+        self._file_ids: dict[tuple[str, int, int], str] = {}  # کش file_id (حافظهٔ worker)
+        if settings.business_mode:
+            # لاین معمولی برای bootstrap کردن file_id (API کسب‌وکاری فقط file_id می‌پذیرد)
+            if not settings.upload_chat_id:
+                raise ValueError(
+                    "در حالت SHM_BALE__BUSINESS_MODE=true باید SHM_BALE__UPLOAD_CHAT_ID "
+                    "تنظیم شود (API کسب‌وکاری فقط file_id می‌پذیرد؛ فایل یک‌بار از "
+                    "لاین معمولی به این چت ارسال و file_id آن کش می‌شود)."
+                )
+            self._upload_client = BaseHttpAdapter(
+                base_url=f"{settings.base_url}/bot{settings.token}",
+                proxy=settings.proxy,
+            )
+        self.capabilities = Capabilities(max_document_bytes=settings.max_document_mb * 1024 * 1024)
+
+    async def close(self) -> None:
+        if self._upload_client is not None:
+            await self._upload_client.close()
+        await super().close()
+
+    async def send_text(
+        self, to: str, text: str, *, idempotency_key: str | None = None
+    ) -> AdapterResult:
+        _check_text_length(text)
+        try:
+            body = await self._post("sendMessage", json={"chat_id": to, "text": text})
+        except _HttpError as exc:
+            raise _to_bale_error(exc)
+        return self._result(body)
+
+    async def send_document(
+        self, to: str, file_path: Path, caption: str = "", *,
+        idempotency_key: str | None = None,
+    ) -> AdapterResult:
+        _check_text_length(caption, is_caption=True)
+        stat = file_path.stat()
+        self.capabilities.check_document_size(stat.st_size)
+        if self._business:
+            # مستند API کسب‌وکاری: ارسال فایل فقط با file_id (نه multipart/URL)
+            file_id = await self._bootstrap_file_id(file_path, stat)
+            try:
+                body = await self._post(
+                    "sendDocument",
+                    data={"chat_id": to, "document": file_id, **({"caption": caption} if caption else {})},
+                )
+            except _HttpError as exc:
+                raise _to_bale_error(exc)
+            return self._result(body)
+        with file_path.open("rb") as fh:
+            try:
+                body = await self._post(
+                    "sendDocument",
+                    data={"chat_id": to, **({"caption": caption} if caption else {})},
+                    files={"document": (file_path.name, fh, "application/pdf")},
+                )
+            except _HttpError as exc:
+                raise _to_bale_error(exc)
+        return self._result(body)
+
+    async def health_check(self) -> bool:
+        try:
+            body = await self._post("getMe")
+        except Exception:
+            return False
+        return bool(body.get("ok"))
+
+    # ------------------------------------------------------------------ helpers
+
+    async def _bootstrap_file_id(self, file_path: Path, stat: Any) -> str:
+        """ساخت file_id با یک ارسال از لاین معمولی به ``upload_chat_id``.
+
+        طبق مستند بله، ارسال مجدد با file_id «بدون محدودیت حجم» است و روش
+        پیشنهادی خود بله است؛ file_id برای هر بازو یکتاست (بین بازوها منتقل
+        نمی‌شود) و کش کلید آن بر اساس (مسیر، حجم، mtime) ساخته می‌شود.
+        """
+        cache_key = (str(file_path), stat.st_size, stat.st_mtime_ns)
+        cached = self._file_ids.get(cache_key)
+        if cached:
+            return cached
+        assert self._upload_client is not None  # در __init__ تضمین شده است
+        with file_path.open("rb") as fh:
+            try:
+                body = await self._upload_client._post(  # noqa: SLF001 — لاین داخلی همین کلاس
+                    "sendDocument",
+                    data={"chat_id": self._settings.upload_chat_id},
+                    files={"document": (file_path.name, fh, "application/pdf")},
+                )
+            except _HttpError as exc:
+                raise _to_bale_error(exc)
+        result = body.get("result") or {}
+        document = result.get("document") or {}
+        file_id = document.get("file_id")
+        if not file_id:
+            raise PermanentSendError(
+                "bale_file_id_missing",
+                "پاسخ sendDocument لاین معمولی فیلد result.document.file_id ندارد؛ "
+                "bootstrap کردن file_id برای لاین کسب‌وکاری ممکن نشد.",
+                detail={"body": _strip_chat(body)},
+            )
+        self._file_ids[cache_key] = str(file_id)
+        return str(file_id)
+
+    @staticmethod
+    def _result(body: dict) -> AdapterResult:
+        """پاسخ موفق بله ساختار تلگرامی دارد: {ok, result:{message_id,...}}"""
+        if not body.get("ok"):
+            raise _body_error(body)
+        result = body.get("result") or {}
+        return AdapterResult(
+            external_message_id=str(result.get("message_id")) if result.get("message_id") else None,
+            sent_at=datetime.now(timezone.utc),
+            raw=_strip_chat(body),
+        )
+
+
+def _check_text_length(text: str, *, is_caption: bool = False) -> None:
+    if len(text) > MAX_TEXT_CHARS:
+        field = "زیرنویس (caption)" if is_caption else "متن پیام"
+        raise PermanentSendError(
+            "bale_text_too_long",
+            f"{field} {len(text)} کاراکتر است؛ سقف بله {MAX_TEXT_CHARS} کاراکتر است.",
+        )
+
+
+def _to_bale_error(exc: _HttpError) -> Exception:
+    body = exc.body or {}
+    # خطاهای سطح‌بدنهٔ تلگرام‌مانند: {ok:false, error_code, description}
+    error_code = body.get("error_code") or exc.status_code
+    description = str(body.get("description", ""))[:300]
+    retry_after = _retry_after(body)
+    if error_code == 429:
+        return TransientSendError(
+            "bale_rate_limited", description, retry_after_s=retry_after, detail=exc.detail
+        )
+    return PermanentSendError(f"bale_{error_code}", description, detail=exc.detail)
+
+
+def _retry_after(body: dict) -> int | None:
+    """مستند بله: ResponseParameters.retry_after (ثانیه تا رفع محدودیت نرخ)."""
+    value = (body.get("parameters") or {}).get("retry_after")
+    if value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _body_error(body: dict) -> PermanentSendError:
+    error_code = body.get("error_code") or "unknown"
+    description = str(body.get("description", ""))[:300]
+    return PermanentSendError(f"bale_{error_code}", description, detail={"body": _strip_chat(body)})
+
+
+def _strip_chat(body: dict) -> dict:
+    """حذف بخش chat از پاسخ خام قبل از ذخیره در log (NFR-12)."""
+    result = dict(body)
+    inner = result.get("result")
+    if isinstance(inner, dict) and "chat" in inner:
+        inner = dict(inner)
+        inner.pop("chat", None)
+        result["result"] = inner
+    return result
