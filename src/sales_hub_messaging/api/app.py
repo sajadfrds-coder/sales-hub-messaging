@@ -1,0 +1,224 @@
+"""API داخلی Sales Hub Messaging — قرارداد عملیات ارسال (بخش ۱۱ سند SRS).
+
+این API «لانچر» است و مستقیماً API پیام‌رسان‌ها را expose نمی‌کند؛ همهٔ
+endpointها زیر ``/api/v1`` و پشت هدر ``X-Internal-Token`` هستند (در صورت
+پیکربندی). اجرای نمونه:
+
+    uvicorn sales_hub_messaging.api.app:build_app --factory --port 8080
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from typing import Any
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Response, status
+
+from sales_hub_messaging import __version__, security
+from sales_hub_messaging.config import Settings
+from sales_hub_messaging.domain.enums import Channel, ConsentEventType
+from sales_hub_messaging.sending import outbox
+
+logger = logging.getLogger(__name__)
+
+
+def build_app(settings: Settings | None = None) -> FastAPI:
+    import sales_hub_messaging.db as db_mod
+
+    settings = settings or Settings()  # type: ignore[assignment]
+    security.init(settings.security.master_key)
+
+    async def require_token(
+        x_internal_token: str | None = Header(default=None, alias="X-Internal-Token"),
+    ) -> None:
+        if settings.api.internal_token and x_internal_token != settings.api.internal_token:
+            raise HTTPException(status.HTTP_401_UNAUTHORIZED, "توکن داخلی نامعتبر است")
+
+    app = FastAPI(
+        title="Sales Hub Messaging — Internal API",
+        version="0.1.0",
+        docs_url=None,  # API داخلی؛ مستندات غیرفعال
+        redoc_url=None,
+    )
+    app.state.settings = settings
+
+    @app.on_event("startup")
+    async def _startup() -> None:
+        if not settings.api.internal_token:
+            logger.warning(
+                "SHM_API__INTERNAL_TOKEN خالی است؛ API بدون احراز هویت اجرا می‌شود. "
+                "این حالت فقط برای محیط توسعه/پشت شبکهٔ بسته مجاز است."
+            )
+        app.state.pool = await db_mod.create_pool(settings.database.url)
+
+    @app.on_event("shutdown")
+    async def _shutdown() -> None:
+        await app.state.pool.close()
+
+    # ------------------------------------------------------------------ health
+
+    @app.get("/healthz", tags=["ops"])
+    async def healthz() -> dict[str, Any]:
+        # بدون توکن — فقط برای لود‌بالانس/مانیتورینگ.
+        try:
+            await app.state.pool.execute("SELECT 1")
+            return {"ok": True, "version": __version__, "db": True}
+        except Exception as exc:
+            raise HTTPException(503, f"db: {exc}") from exc
+
+    # ---------------------------------------------------------------- contacts
+
+    @app.post("/api/v1/contacts", status_code=201, tags=["contacts"])
+    async def register_contact(
+        body: dict[str, Any], _: None = Depends(require_token)
+    ) -> dict[str, Any]:
+        try:
+            platform = Channel(body["platform"])
+        except ValueError as exc:
+            raise HTTPException(422, "platform نامعتبر است") from exc
+        contact_id = await outbox.register_contact(
+            app.state.pool,
+            crm_identity_id=body["crm_identity_id"],
+            platform=platform,
+            handle=str(body["handle"]).strip(),
+            handle_type=body.get("handle_type") or _default_handle_type(platform),
+            source=body.get("source", "crm_import"),
+            verify=bool(body.get("verify", False)),
+        )
+        return {"contact_id": contact_id}
+
+    @app.post("/api/v1/contacts/{contact_id}/consent", tags=["contacts"])
+    async def consent(
+        contact_id: str, body: dict[str, Any], _: None = Depends(require_token)
+    ) -> dict[str, Any]:
+        try:
+            event = ConsentEventType(body["action"])
+        except ValueError as exc:
+            raise HTTPException(
+                422, "action باید grant|revoke|started|block باشد"
+            ) from exc
+        await outbox.record_consent(app.state.pool, contact_id, event, body.get("source"))
+        return {"contact_id": contact_id, "consent": event.value}
+
+    # ------------------------------------------------------------ send requests
+
+    @app.post("/api/v1/send-requests", status_code=202, tags=["sending"])
+    async def create_request(
+        body: dict[str, Any],
+        response: Response,
+        idempotency_key: str = Header(alias="Idempotency-Key"),
+        _: None = Depends(require_token),
+    ) -> dict[str, Any]:
+        try:
+            files = [
+                outbox.FileIn(
+                    document_version_id=f["document_version_id"],
+                    storage_key=f["storage_key"],
+                    file_name=f["file_name"],
+                    size_bytes=int(f["size_bytes"]),
+                )
+                for f in body.get("files", [])
+            ]
+            targets = [
+                outbox.TargetIn(platform=Channel(t["platform"]), contact_id=t["contact_id"])
+                for t in body.get("targets", [])
+            ]
+        except (KeyError, ValueError) as exc:
+            raise HTTPException(422, f"بدنهٔ درخواست نامعتبر: {exc}") from exc
+
+        if not files:
+            raise HTTPException(422, "حداقل یک فایل الزامی است (MVP فقط PDF)")
+        if not targets:
+            raise HTTPException(422, "حداقل یک مقصد الزامی است")
+
+        try:
+            request_id, created = await outbox.create_send_request(
+                app.state.pool,
+                idempotency_key=idempotency_key,
+                crm_identity_id=body["crm_identity_id"],
+                message_text=body.get("message_text", ""),
+                files=files,
+                targets=targets,
+                created_by=body.get("created_by", "unknown"),
+                crm_opportunity_id=body.get("crm_opportunity_id"),
+                queue_now=True,
+            )
+        except outbox.InvalidTargetError as exc:
+            # مقصد بدون رضایت/verify → ارسال ممنوع (AT-06)
+            raise HTTPException(409, str(exc)) from exc
+
+        if not created:
+            response.status_code = status.HTTP_200_OK
+        view = await outbox.get_request_view(app.state.pool, request_id)
+        return {"created": created, **(view or {})}
+
+    @app.post("/api/v1/send-requests/{request_id}/confirm", tags=["sending"])
+    async def confirm(request_id: str, _: None = Depends(require_token)) -> dict[str, Any]:
+        await outbox.confirm_send_request(app.state.pool, request_id)
+        return await _view_or_404(app, request_id)
+
+    @app.get("/api/v1/send-requests/{request_id}", tags=["sending"])
+    async def get_request(request_id: str, _: None = Depends(require_token)) -> dict[str, Any]:
+        return await _view_or_404(app, request_id)
+
+    @app.get("/api/v1/crm-sync/{target_id}", tags=["crm"])
+    async def crm_sync_status(target_id: str, _: None = Depends(require_token)) -> dict[str, Any]:
+        async with app.state.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                SELECT id, status, attempt_count, max_attempts, crm_note_id,
+                       last_error, done_at
+                FROM crm_activity_sync WHERE target_id=$1
+                """,
+                target_id,
+            )
+        if row is None:
+            raise HTTPException(404, "ردیف همگام‌سازی برای این مقصد ثبت نشده است")
+        return {
+            "status": row["status"],
+            "attempt_count": row["attempt_count"],
+            "max_attempts": row["max_attempts"],
+            "crm_note_id": row["crm_note_id"],
+            "last_error": row["last_error"],
+            "done_at": row["done_at"].isoformat() if row["done_at"] else None,
+        }
+
+    @app.get("/api/v1/payload-example", tags=["docs"], include_in_schema=False)
+    async def payload_example() -> dict[str, Any]:
+        return json.loads(_EXAMPLE)
+
+    return app
+
+
+async def _view_or_404(app: FastAPI, request_id: str) -> dict[str, Any]:
+    view = await outbox.get_request_view(app.state.pool, request_id)
+    if view is None:
+        raise HTTPException(404, "درخواست یافت نشد")
+    return view
+
+
+def _default_handle_type(platform: Channel) -> str:
+    return {
+        Channel.BALE_SAFIR: "phone",      # سفیر بله: ارسال با شماره موبایل
+        Channel.RUBIKA: "user_guid",
+        Channel.TELEGRAM_USER: "phone",
+    }.get(platform, "chat_id")
+
+
+_EXAMPLE = """
+{
+  "crm_identity_id": "11111111-2222-3333-4444-555555555555",
+  "crm_opportunity_id": null,
+  "message_text": "سلام؛ کاتالوگ و مشخصات فنی جهت بررسی ارسال شد.",
+  "files": [
+    {"document_version_id": "v-uuid-1", "storage_key": "2026/12/uuid-1.pdf",
+     "file_name": "catalog.pdf", "size_bytes": 1048576}
+  ],
+  "targets": [
+    {"platform": "eitaa", "contact_id": "contact-uuid-1"},
+    {"platform": "bale", "contact_id": "contact-uuid-2"}
+  ]
+}
+"""
+"
