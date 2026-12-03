@@ -18,7 +18,7 @@ dependencies = [
 
 [project.optional-dependencies]
 api = ["fastapi>=0.111", "uvicorn[standard]>=0.30"]
-crm = ["zeep[async]>=8.0"]
+crm = ["zeep>=8.0"]
 telegram-user = ["telethon>=1.36", "cryptg>=0.4"]
 dev = ["ruff>=0.4"]
 
@@ -28,3 +28,10 @@ where = ["src"]
 [tool.ruff]
 line-length = 100
 target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF", "BLE"]
+ignore = [
+    "RUF001", "RUF002", "RUF003",  # متن پروژه فارسی است؛ «حروف مبهم» قانونی‌اند
+    "B027",                        # start/close اختیاری در قرارداد MessagingAdapter
+]
