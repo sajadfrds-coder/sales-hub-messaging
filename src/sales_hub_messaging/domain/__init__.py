@@ -1,0 +1,41 @@
+from sales_hub_messaging.domain.enums import (
+    Channel,
+    ConsentEventType,
+    ConsentStatus,
+    ContactStatus,
+    ErrorClass,
+    ItemStatus,
+    RequestStatus,
+    SyncStatus,
+)
+from sales_hub_messaging.domain.ports import (
+    AdapterResult,
+    Capabilities,
+    CrmError,
+    CrmGateway,
+    MessagingAdapter,
+    PermanentSendError,
+    SendError,
+    TransientSendError,
+    UnknownSendError,
+)
+
+__all__ = [
+    "AdapterResult",
+    "Capabilities",
+    "Channel",
+    "ConsentEventType",
+    "ConsentStatus",
+    "ContactStatus",
+    "CrmError",
+    "CrmGateway",
+    "ErrorClass",
+    "ItemStatus",
+    "MessagingAdapter",
+    "PermanentSendError",
+    "RequestStatus",
+    "SendError",
+    "SyncStatus",
+    "TransientSendError",
+    "UnknownSendError",
+]
