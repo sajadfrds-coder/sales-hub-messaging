@@ -1,0 +1,106 @@
+"""آداپتور تلگرام (Bot API رسمی).
+
+* مستندات رسمی: https://core.telegram.org/bots/api
+* Base URL: https://api.telegram.org/bot{TOKEN}/{method}
+* محدودیت‌های مستند (Bot FAQ):
+  - حدود ۳۰ پیام در ثانیه در کل (broadcast) و ~۱ پیام در ثانیه به یک chat؛
+  - بات فقط می‌تواند به کاربری پیام دهد که قبلاً بات را start کرده است.
+  - sendDocument از طریق HTTP حداکثر ۵۰MB (سرور محلی Bot API تا 2GB).
+* ⚠️ عملیات: api.telegram.org از شبکهٔ ایران فیلتر است؛ تنظیم
+  ``SHM_TELEGRAM_BOT__PROXY`` برای سرور On-Prem الزامی است.
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from pathlib import Path
+
+from sales_hub_messaging.adapters.http_base import BaseHttpAdapter, _HttpError
+from sales_hub_messaging.config import TelegramBotSettings
+from sales_hub_messaging.domain.enums import Channel
+from sales_hub_messaging.domain.ports import (
+    AdapterResult,
+    Capabilities,
+    MessagingAdapter,
+    PermanentSendError,
+    TransientSendError,
+)
+
+
+class TelegramBotAdapter(MessagingAdapter, BaseHttpAdapter):
+    channel = Channel.TELEGRAM_BOT
+
+    def __init__(self, settings: TelegramBotSettings) -> None:
+        if not settings.token:
+            raise ValueError("SHM_TELEGRAM_BOT__TOKEN تنظیم نشده است")
+        super().__init__(
+            base_url=f"{settings.base_url}/bot{settings.token}",
+            proxy=settings.proxy,
+        )
+        self.capabilities = Capabilities(max_document_bytes=settings.max_document_mb * 1024 * 1024)
+
+    async def send_text(
+        self, to: str, text: str, *, idempotency_key: str | None = None
+    ) -> AdapterResult:
+        # idempotency_key در Bot API تلگرام پشتیبانی سروری ندارد؛ برای انطباق قرارداد است.
+        try:
+            body = await self._post("sendMessage", json={"chat_id": to, "text": text})
+        except _HttpError as exc:
+            raise _to_tg_error(exc) from exc
+        return self._result(body)
+
+    async def send_document(
+        self, to: str, file_path: Path, caption: str = "", *,
+        idempotency_key: str | None = None,
+    ) -> AdapterResult:
+        self.capabilities.check_document_size(file_path.stat().st_size)
+        with file_path.open("rb") as fh:
+            try:
+                body = await self._post(
+                    "sendDocument",
+                    data={"chat_id": to, "caption": caption},
+                    files={"document": (file_path.name, fh, "application/pdf")},
+                )
+            except _HttpError as exc:
+                raise _to_tg_error(exc) from exc
+        return self._result(body)
+
+    async def health_check(self) -> bool:
+        try:
+            body = await self._post("getMe")
+        except Exception:  # noqa: BLE001 — هر خطایی یعنی کانال ناسالم است
+            return False
+        return bool(body.get("ok"))
+
+    @staticmethod
+    def _result(body: dict) -> AdapterResult:
+        if not body.get("ok"):
+            raise _body_error(body)
+        result = body.get("result") or {}
+        message_id = result.get("message_id")
+        return AdapterResult(
+            external_message_id=str(message_id) if message_id else None,
+            sent_at=datetime.now(UTC),
+            raw=body,
+        )
+
+
+def _to_tg_error(exc: _HttpError) -> Exception:
+    body = exc.body or {}
+    description = str(body.get("description", ""))[:300]
+    error_code = body.get("error_code") or exc.status_code
+    if error_code == 429:
+        retry_after = (body.get("parameters") or {}).get("retry_after")
+        return TransientSendError(
+            "tg_rate_limited", description, retry_after_s=retry_after, detail=exc.detail
+        )
+    if isinstance(error_code, int) and error_code >= 500:
+        # خطای سرور تلگرام (مثل 500/502) موقت است — مثل نگاشت بله.
+        return TransientSendError(f"tg_{error_code}", description, detail=exc.detail)
+    return PermanentSendError(f"tg_{error_code}", description, detail=exc.detail)
+
+
+def _body_error(body: dict) -> PermanentSendError:
+    error_code = body.get("error_code") or "unknown"
+    description = str(body.get("description", ""))[:300]
+    return PermanentSendError(f"tg_{error_code}", description, detail={"body": body})
