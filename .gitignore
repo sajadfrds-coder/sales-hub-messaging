@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.venv/
+.env
+*.session
+*.session-journal
+dist/
+build/
+*.egg-info/
+.ruff_cache/

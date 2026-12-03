@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sales-hub-messaging"
+version = "0.1.0"
+description = "Sales Hub Messaging Gateway — multi-channel outbound messaging (Bale/Eitaa/Rubika/Telegram) integrated with Payamgostar CRM"
+requires-python = ">=3.11"
+readme = "README.md"
+dependencies = [
+    "httpx>=0.27",
+    "asyncpg>=0.29",
+    "cryptography>=42.0",
+    "pydantic>=2.7",
+    "pydantic-settings>=2.3",
+]
+
+[project.optional-dependencies]
+api = ["fastapi>=0.111", "uvicorn[standard]>=0.30"]
+crm = ["zeep[async]>=8.0"]
+telegram-user = ["telethon>=1.36", "cryptg>=0.4"]
+dev = ["ruff>=0.4"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
