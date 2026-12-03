@@ -1,0 +1,134 @@
+# Sales Hub Messaging Gateway
+
+ماژول ارسال چندکانالهٔ **Payamgostar Sales Hub** (سند SRS نسخهٔ ۱.۰) — متصل به
+وب‌سرویس SOAP پیام‌گستر، با صف پایدار (Transactional Outbox)، کنترل تکرار
+(Idempotency)، Retry فقط برای خطاهای موقت، تفکیک وضعیت **UNKNOWN** در Timeout و
+**همگام‌سازی مستقل CRM** (خطای ثبت سابقه هرگز باعث ارسال مجدد پیام نمی‌شود).
+
+> زبان پیاده‌سازی: Python 3.11+ · پایگاه داده: PostgreSQL 15+ (سند، بخش ۷.۳)
+
+---
+
+## ۱) وضعیت کانال‌ها (خلاصهٔ فنی — جزئیات در `docs/ARCHITECTURE.md`)
+
+| کانال | ارسال از «حساب شخصی» | مسیر رسمی قابل اتکا | نکات کلیدی |
+|---|---|---|---|
+| **بله (Bot API)** | ❌ API عمومی ندارد | Bot API ([docs.bale.ai](https://docs.bale.ai)) — ساخت بات با [@BotFather](https://ble.ir/botfather) | ساختار تلگرام‌مانند؛ سقف فایل ۵۰MB؛ محدودیت نرخ API معمولی «تعاملی» است → برای اطلاع‌رسانی، **API کسب‌وکاری** `tapi.bale.ai/business/bot{TOKEN}` (⚠️ فایل فقط با `file_id` — bootstrap خودکار از لاین معمولی) |
+| **بله (سفیر)** ⭐ | — | **سرویس سفیر** ([docs.bale.ai/safir](https://docs.bale.ai/safir)) — `safir.bale.ai/api/v3` | ارسال سازمانی **با شماره موبایل** (بدون نیاز به start بات)؛ ⭐ idempotency رسمی با `request_id`؛ آپلود تا ۵۰۰MB؛ خطای 17 یعنی «مشتری بله ندارد»؛ خطای 20 یعنی «اعتبار کافی نیست» — مسیر پیشنهادی برای ارسال CRM |
+| **ایتا** | ❌ | EitaaYar API ([مستند رسمی](https://github.com/eitaa/Documentation)) | ارسال فقط با «اجازهٔ کاربر» (Start/لینک مستقیم)؛ سیستم **اعتبار پیام** (۵۰هزار پیام رایگان اولیه)؛ شناسهٔ پیام باز نمی‌گردد |
+| **روبیکا** | ❌ | Bot API v3 ([rubika.ir/botapi](https://rubika.ir/botapi)) | `POST botapi.rubika.ir/v3/{token}/{method}`؛ ارسال فایل دومرحله‌ای `upload` → `sendMessage{file_inline}`؛ رویدادها با getUpdates/webhook |
+| **تلگرام (بات)** | — | [Bot API](https://core.telegram.org/bots/api) | پایدارترین مسیر؛ ~۳۰ پیام/ثانیه کل و ~۱ پیام/ثانیه به هر چت؛ سقف ۵۰MB؛ کاربر باید بات را start کرده باشد؛ **از سرور ایران نیاز به proxy دارد** |
+| **تلگرام (حساب شخصی)** | ✅ MTProto (رسمی/باز) | `api_id`/`api_hash` از [my.telegram.org](https://my.telegram.org) | فقط به‌صورت آداپتور ایزوله و با ریسک‌های ضداسپم (FloodWait/PeerFlood)؛ Telethon فعال است (مخزن GitHub آرشیو/مهاجرت‌یافته)؛ Pyrogram آرشیو شده → fork فعال kurigram |
+
+**سیاست:** روش‌های غیررسمی (session scraping، شبیه‌ساز مرورگر، reverse-engineering)
+در طراحی ممنوع‌اند — تحلیل کامل ریسک در `docs/ARCHITECTURE.md`.
+
+## ۲) معماری در یک نگاه
+
+```
+┌────────────────────────── Sales Hub (موجود) ──────────────────────────┐
+│  CRM Connector (Identity/BusinessNote)      UI ارسال کارشناس          │
+└───────────┬───────────────────────────────────────────┬──────────────┘
+            │ SOAP                                      │ POST /api/v1/send-requests
+            ▼                                           ▼ (Idempotency-Key)
+┌─────────────────────── Messaging Gateway (این پکیج) ─────────────────┐
+│  Outbox (PostgreSQL) ── claim با FOR UPDATE SKIP LOCKED ──▶ SendWorker│
+│      │                                                   │ Adapterها:  │
+│      │  پس از نتیجهٔ «پایانی» هر مقصد                     │  Bale       │
+│      ▼                                                   │  Eitaa      │
+│  crm_activity_sync ──▶ CrmSyncWorker ──▶ Payamgostar SOAP │  Rubika     │
+│  (مستقل از ارسال!)    (retry فقط همین صف)                 │  Telegram×2 │
+└───────────────────────────────────────────────────────────┘────────────┘
+```
+
+سه قانون طلایی پیاده‌سازی‌شده:
+
+1. **Idempotency**: `send_requests.idempotency_key` یونیک → کلیک تکراری درخواست جدید نمی‌سازد؛ هر مقصد فقط یک ردیف `crm_activity_sync` دارد (`UNIQUE(target_id)`).
+2. **UNKNOWN-safe Retry**: Timeout پس از ارسال درخواست هرگز «تکرار خودکار» نمی‌شود؛ خطاها به permanent/transient/unknown کلاس‌بندی می‌شوند و فقط transient با backoff (و احترام به `retry_after`) تکرار می‌شود.
+3. **تفکیک CRM**: «ارسال پیام» و «ثبت سابقه» دو چرخهٔ عمر مستقل دارند؛ خطای CRM فقط در صف همگام‌سازی retry می‌شود (FR-036).
+
+## ۳) نصب و راه‌اندازی
+
+```bash
+# ۱) نصب (با extraهای موردنیاز)
+pip install -e ".[api,crm]"
+pip install -e ".[telegram-user]"     # فقط اگر MTProto فعال است
+
+# ۲) دیتابیس
+psql "$SHM_DATABASE__URL" -f migrations/001_init.sql
+
+# ۳) تنظیمات
+cp .env.example .env   # توکن‌ها و تنظیمات CRM را کامل کنید
+
+# ۴) سرویس‌ها (systemd/supervisor جدا برای هرکدام)
+python -m sales_hub_messaging api                              # API داخلی :8080
+python -m sales_hub_messaging send-worker --channels bale,eitaa,rubika
+python -m sales_hub_messaging crm-sync-worker                  # worker مستقل CRM
+python -m sales_hub_messaging reaper                           # جاروی صف (30s)
+```
+
+تست سریع یک کانال (ابزار گام‌های POC):
+
+```bash
+python -m sales_hub_messaging probe --channel bale --to <chat_id> --text "تست"
+python -m sales_hub_messaging probe --channel eitaa --to <eitaa_id> --file catalog.pdf
+```
+
+## ۴) نمونهٔ API داخلی
+
+```bash
+curl -X POST http://localhost:8080/api/v1/send-requests \
+  -H "Idempotency-Key: inv-2026-12-08-0001" \
+  -H "X-Internal-Token: ..." -H "Content-Type: application/json" \
+  -d '{
+    "crm_identity_id": "11111111-2222-3333-4444-555555555555",
+    "message_text": "سلام؛ کاتالوگ جهت بررسی ارسال شد.",
+    "files": [{"document_version_id": "v1", "storage_key": "2026/12/uuid.pdf",
+               "file_name": "catalog.pdf", "size_bytes": 1048576}],
+    "targets": [{"platform": "eitaa", "contact_id": "<uuid>"}]
+  }'
+# پاسخ: 202 → {"created": true, "request_id": "...", "status": "QUEUED", ...}
+```
+
+## ۵) نگاشت وضعیت‌ها (سند، بخش ۱۰.۳)
+
+| ردیف | وضعیت‌ها |
+|---|---|
+| `send_target_items.status` | PENDING → SENDING → ACCEPTED / FAILED / UNKNOWN / CANCELLED |
+| `crm_activity_sync.status` | PENDING → SYNCING → SYNCED / FAILED / NEEDS_REVIEW |
+| کلاس خطا | `permanent` (بدون retry) · `transient` (retry با backoff) · `unknown` (بدون retry خودکار) |
+
+## ۶) ساختار پکیج
+
+```
+src/sales_hub_messaging/
+├── config.py              پیکربندی (SHM_* در .env)
+├── security.py            رمزنگاری Fernet توکن/handle + sha256 lookup
+├── domain/
+│   ├── enums.py           Channel/ItemStatus/ErrorClass/SyncStatus...
+│   └── ports.py           MessagingAdapter, CrmGateway, SendError(3 کلاس)
+├── adapters/              پیاده‌سازی هر کانال (Bale×2/Eitaa/Rubika/TG Bot/TG User)
+│   ├── bale.py            Bot API بله (لاین معمولی/کسب‌وکاری + bootstrap فایل)
+│   ├── bale_safir.py      ⭐ سفیر بله — ارسال با شماره موبایل (request_id رسمی)
+│   └── http_base.py       نقشهٔ خطا: 429/5xx/timeout → transient/unknown
+├── sending/
+│   ├── outbox.py          صف + idempotency + claim + finalize + ساخت CRM sync
+│   ├── worker.py          ارسال، pacing، backoff، تفکیک UNKNOWN
+│   └── reaper.py          worker_lost → UNKNOWN، consent_revoked → CANCELLED
+├── crm/payamgostar.py     SaveBusinessNote (SOAP/zeep) + dedup با marker
+├── crm_sync/worker.py     worker مستقل همگام‌سازی CRM
+└── api/app.py             FastAPI داخلی (/api/v1)
+```
+
+## ۷) مراجع رسمی
+
+- پیام‌گستر — پورتال وب‌سرویس: <https://developer.payamgostar.com/soap-docs/>
+- بله — مستندات Bot API: <https://docs.bale.ai> (فارسی) · BotFather: <https://ble.ir/botfather>
+- ایتا — مستند رسمی ارسال: <https://github.com/eitaa/Documentation> · پنل: <https://eitaayar.ir>
+- روبیکا — Bot API: <https://rubika.ir/botapi>
+- تلگرام — Bot API: <https://core.telegram.org/bots/api> · MTProto: <https://core.telegram.org/api#mtproto> · api_id: <https://my.telegram.org>
+
+چک‌لیست عملی POC: **[`docs/CHANNELS-POC-CHECKLIST.md`](docs/CHANNELS-POC-CHECKLIST.md)**
+تحلیل کامل ریسک/معماری: **[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)**
+بررسی صفر تا صد مستندات بله (سه لاین Bot/Business/سفیر + جدول کامل تفاوت‌ها):
+**[`docs/bale-api-review.md`](docs/bale-api-review.md)**
