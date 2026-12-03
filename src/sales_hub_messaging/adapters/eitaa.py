@@ -1,0 +1,118 @@
+"""آداپتور ایتا (EitaaYar Bot API رسمی).
+
+* مستندات رسمی: https://github.com/eitaa/Documentation (SendMessage)
+* Base URL: https://eitaayar.ir/api/{TOKEN}/{method}
+* ⚠️ قواعد مهم مستندشده:
+  - ارسال فقط به کاربری ممکن است که «Start/لینک مستقیم» را زده و اجازهٔ
+    ارسال داده است (کلام مستند رسمی ایتا) → consent در لایهٔ Identity چک می‌شود.
+  - هر پیام از «اعتبار برنامه» کسر می‌شود؛ در ابتدای ساخت برنامه ۵۰,۰۰۰
+    پیام رایگان است و موجودی از پنل ایتایار خریداری می‌شود.
+  - پاسخ موفق: {"ok": true, "result": "success"} — بدون شناسهٔ پیام.
+* ارسال فایل با sendFile (multipart) طبق نمونهٔ کارفرما انجام می‌شود؛
+  نام دقیق فیلدها/سقف حجم باید در POC با توکن آزمایشی نهایی شود.
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from sales_hub_messaging.adapters.http_base import BaseHttpAdapter, _HttpError
+from sales_hub_messaging.config import EitaaSettings
+from sales_hub_messaging.domain.enums import Channel
+from sales_hub_messaging.domain.ports import (
+    AdapterResult,
+    Capabilities,
+    MessagingAdapter,
+    PermanentSendError,
+    TransientSendError,
+)
+
+
+class EitaaAdapter(MessagingAdapter, BaseHttpAdapter):
+    channel = Channel.EITAA
+
+    def __init__(self, settings: EitaaSettings) -> None:
+        if not settings.token:
+            raise ValueError("SHM_EITAA__TOKEN تنظیم نشده است")
+        super().__init__(base_url=f"{settings.base_url}/{settings.token}", proxy=settings.proxy)
+        self.capabilities = Capabilities(max_document_bytes=settings.max_document_mb * 1024 * 1024)
+
+    async def send_text(
+        self, to: str, text: str, *, idempotency_key: str | None = None
+    ) -> AdapterResult:
+        # idempotency_key در ایتا پشتیبانی سروری ندارد؛ صرفاً برای انطباق قرارداد است.
+        try:
+            body = await self._post("sendMessage", json={"chat_id": to, "text": text})
+        except _HttpError as exc:
+            raise _to_eitaa_error(exc) from exc
+        return self._result(body)
+
+    async def send_document(
+        self, to: str, file_path: Path, caption: str = "", *,
+        idempotency_key: str | None = None,
+    ) -> AdapterResult:
+        self.capabilities.check_document_size(file_path.stat().st_size)
+        with file_path.open("rb") as fh:
+            try:
+                body = await self._post(
+                    # طبق نمونهٔ کارفرما؛ نام دقیق فیلدها در POC نهایی می‌شود:
+                    "sendFile",
+                    data={"chat_id": to, "caption": caption},
+                    files={"file": (file_path.name, fh, "application/pdf")},
+                )
+            except _HttpError as exc:
+                raise _to_eitaa_error(exc) from exc
+        return self._result(body)
+
+    async def health_check(self) -> bool:
+        # ایتا متد getMe ندارد؛ با یک درخواست sendMessage به chat_id نامعتبر
+        # قابل تشخیص است ولی اعتبار مصرف می‌کند؛ سلامت با اولین ارسال واقعی سنجیده می‌شود.
+        return True
+
+    @staticmethod
+    def _result(body: dict) -> AdapterResult:
+        if body.get("ok") is not True:
+            raise _body_error(body)
+        return AdapterResult(
+            external_message_id=None,  # ایتا شناسهٔ پیام باز نمی‌گرداند
+            sent_at=datetime.now(UTC),
+            raw=body,
+        )
+
+
+def _to_eitaa_error(exc: _HttpError) -> Exception:
+    body = exc.body or {}
+    message = _error_text(body) or f"HTTP {exc.status_code}"
+    if exc.status_code == 429:
+        return TransientSendError("eitaa_rate_limited", message, detail=exc.detail)
+    return PermanentSendError(f"eitaa_http_{exc.status_code}", message, detail=exc.detail)
+
+
+def _body_error(body: dict) -> PermanentSendError:
+    message = _error_text(body) or "پاسخ ناموفق ایتایار"
+    lowered = message.lower()
+    # مستند رسمی فقط می‌گوید «هر جواب دیگری به معنای عدم موفقیت است»؛
+    # خطاهای رایج اعتبار/مجوز را صریح کد می‌کنیم تا اپراتور سریع اقدام کند.
+    if "credit" in lowered or "اعتبار" in lowered:
+        return PermanentSendError(
+            "eitaa_no_credit",
+            "اعتبار ارسال برنامه ایتا کافی نیست؛ از پنل ایتایار شارژ کنید.",
+            detail={"body": body},
+        )
+    if "permission" in lowered or "اجازه" in lowered or "start" in lowered:
+        return PermanentSendError(
+            "eitaa_no_consent",
+            "کاربر اجازهٔ دریافت پیام (Start) را به برنامه نداده است.",
+            detail={"body": body},
+        )
+    return PermanentSendError("eitaa_rejected", message, detail={"body": body})
+
+
+def _error_text(body: dict[str, Any]) -> str:
+    for key in ("error", "message", "detail", "result"):
+        value = body.get(key)
+        if isinstance(value, str) and value.strip():
+            return value[:300]
+    return ""

@@ -1,0 +1,272 @@
+"""آداپتور بله — سرویس سفیر (Safir) — ارسال با «شماره موبایل» برای سازمان‌ها.
+
+* مستندات رسمی: https://docs.bale.ai/safir
+* آدرس‌ها:
+    POST {base}/api/v3/send_message   (JSON؛ هدر ``api-access-key``)
+    POST {base}/api/v3/upload_file    (multipart؛ فیلد ``file``؛ سقف ۵۰۰MB)
+* فرمت شماره: دقیقاً ``98`` + ۱۰ رقم (``989xxxxxxxxx``)؛ صفر ابتدایی، +، خط تیره
+  و فاصله قبل از ارسال نرمال‌سازی می‌شوند و نامعتبرها با خطای قطعی رد می‌شوند.
+* ⭐ Idempotency رسمی: مستند سفیر تصریح می‌کند تکرار همان ``request_id``
+  «پیام تکراری ارسال نمی‌کند». شناسهٔ آیتم صف (send_target_items.id) به‌عنوان
+  ``request_id`` پاس می‌شود؛ بنابراین retry یک خطای موقت هرگز دوبل ارسال نمی‌کند.
+* جدول خطاها (ErrorInfo.code):
+    2  InternalServerError        → موقت (retry)
+    3  RateLimitExceeded          → موقت (retry با backoff)
+    4  InvalidInput                → قطعی
+    8  InvalidPhone                → قطعی (شمارهٔ مخاطب نامعتبر)
+    17 NotBaleUser                → قطعی (مشتری اکانت بله ندارد)
+    20 PaymentRequired            → قطعی + هشدار اپراتور (شارژ پنل کسب‌وکار)
+    21 MaximumContactLimitReached → قطعی + هشدار اپراتور
+* ارسال فایل: یک‌بار ``upload_file`` (تا ۵۰۰MB) → ``file_id`` → ارسال مکرر با
+  ``file_id`` (کش در حافظهٔ worker بر اساس مسیر+حجم+mtime فایل).
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+from sales_hub_messaging.adapters.http_base import BaseHttpAdapter, _HttpError
+from sales_hub_messaging.config import BaleSafirSettings
+from sales_hub_messaging.domain.enums import Channel
+from sales_hub_messaging.domain.ports import (
+    AdapterResult,
+    Capabilities,
+    MessagingAdapter,
+    PermanentSendError,
+    TransientSendError,
+    UnknownSendError,
+)
+
+logger = logging.getLogger(__name__)
+
+_PHONE_RE = re.compile(r"^98\d{10}$")
+
+_ERROR_NAMES: dict[int, str] = {
+    2: "InternalServerError",
+    3: "RateLimitExceeded",
+    4: "InvalidInput",
+    8: "InvalidPhone",
+    17: "NotBaleUser",
+    20: "PaymentRequired",
+    21: "MaximumContactLimitReached",
+}
+
+_TRANSIENT_CODES = {2, 3}
+
+
+def normalize_phone(raw: str) -> str:
+    """نرمال‌سازی شمارهٔ موبایل ایران به فرمت سفیر (``989xxxxxxxxx``).
+
+    ورودی‌های پذیرفتنی: ``09121234567``، ``+989121234567``، ``00989121234567``،
+    ``989121234567``، ``9121234567``. هر چیز دیگر → ValueError → PermanentSendError.
+    """
+    digits = re.sub(r"\D", "", str(raw))
+    if digits.startswith("0098"):
+        digits = "98" + digits[4:]
+    elif digits.startswith("98") and len(digits) == 12:
+        pass
+    elif digits.startswith("0") and len(digits) == 11:
+        digits = "98" + digits[1:]
+    elif len(digits) == 10 and digits.startswith("9"):
+        digits = "98" + digits
+    if not _PHONE_RE.fullmatch(digits):
+        raise PermanentSendError(
+            "safir_invalid_phone",
+            f"شمارهٔ موبایل «{raw}» به فرمت قابل قبول سفیر (98 + ۱۰ رقم) تبدیل نشد.",
+        )
+    return digits
+
+
+class BaleSafirAdapter(MessagingAdapter, BaseHttpAdapter):
+    """سرویس سفیر بله — ارسال سازمانی به شماره موبایل (بدون نیاز به start بات)."""
+
+    channel = Channel.BALE_SAFIR
+
+    def __init__(self, settings: BaleSafirSettings) -> None:
+        if not (settings.access_key and settings.bot_id):
+            raise ValueError("SHM_BALE_SAFIR__ACCESS_KEY / SHM_BALE_SAFIR__BOT_ID تنظیم نشده است")
+        super().__init__(
+            base_url=settings.base_url,
+            proxy=settings.proxy,
+            default_headers={"api-access-key": settings.access_key},
+        )
+        self._bot_id = settings.bot_id
+        self.capabilities = Capabilities(max_document_bytes=settings.max_document_mb * 1024 * 1024)
+        # کش file_id در حافظهٔ worker: کلید = (مسیر، حجم، mtime) — ارسال مجدد با
+        # file_id طبق مستند بله «بدون محدودیت حجم» و روش پیشنهادی خود بله است.
+        self._file_ids: dict[tuple[str, int, int], str] = {}
+
+    # ------------------------------------------------------------------ sends
+
+    async def send_text(
+        self, to: str, text: str, *, idempotency_key: str | None = None
+    ) -> AdapterResult:
+        phone = normalize_phone(to)
+        try:
+            body = await self._send_message(
+                phone, {"text": text}, idempotency_key=idempotency_key
+            )
+        except UnknownSendError as exc:
+            raise _maybe_safe_replay(exc, idempotency_key) from exc
+        return self._result(body)
+
+    async def send_document(
+        self, to: str, file_path: Path, caption: str = "", *, idempotency_key: str | None = None
+    ) -> AdapterResult:
+        phone = normalize_phone(to)
+        stat = file_path.stat()
+        self.capabilities.check_document_size(stat.st_size)
+        cache_key = (str(file_path), stat.st_size, stat.st_mtime_ns)
+        file_id = self._file_ids.get(cache_key)
+        if file_id is None:
+            try:
+                async with file_path.open("rb") as fh:
+                    upload = await self._post(
+                        "api/v3/upload_file",
+                        files={"file": (file_path.name, fh, "application/pdf")},
+                    )
+            except UnknownSendError as exc:
+                # timeout روی upload پیامی نمی‌فرستد؛ آپلود مجدد بی‌خطر است.
+                raise TransientSendError(
+                    "safir_upload_timeout",
+                    f"timeout در upload_file سفیر (بی‌خطر برای آپلود مجدد): {exc}",
+                ) from exc
+            file_id = _upload_file_id(upload)
+            self._file_ids[cache_key] = file_id
+            logger.info("safir file uploaded file_name=%s file_id=%s", file_path.name, file_id[:12])
+        message: dict[str, Any] = {"file_id": file_id}
+        if caption:
+            message["text"] = caption
+        try:
+            body = await self._send_message(phone, message, idempotency_key=idempotency_key)
+        except UnknownSendError as exc:
+            raise _maybe_safe_replay(exc, idempotency_key) from exc
+        return self._result(body, file_id=file_id)
+
+    async def health_check(self) -> bool:
+        """سفیر متد getMe ندارد؛ فقط اعتبار پیکربندی چک می‌شود.
+
+        تست واقعی یعنی ارسال یک پیام probe به شمارهٔ خودتان
+        (``python -m sales_hub_messaging probe --channel bale_safir --to 09… --text "تست"``).
+        """
+        return bool(self._bot_id)
+
+    # ---------------------------------------------------------------- helpers
+
+    async def _send_message(
+        self, phone: str, message: dict[str, Any], *, idempotency_key: str | None
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "bot_id": self._bot_id,
+            "phone_number": phone,
+            "message_data": {"message": message},
+        }
+        # ⭐ طبق مستند رسمی سفیر: تکرار همان request_id پیام تکراری نمی‌سازد
+        # → retry خطای موقتِ این آداپتور ذاتاً ایمن است.
+        body["request_id"] = idempotency_key or str(uuid4())
+        try:
+            response = await self._post("api/v3/send_message", json=body)
+        except _HttpError as exc:
+            # اگر خطای سطح HTTP همراه با error_data معنادار بود، کد رسمی سفیر را ترجمه کن
+            http_body = exc.body or {}
+            if http_body.get("error_data"):
+                raise _error_to_send_error(http_body["error_data"]) from exc
+            raise
+        error_data = response.get("error_data")
+        if error_data:
+            raise _error_to_send_error(error_data)
+        return response
+
+    @staticmethod
+    def _result(body: dict[str, Any], *, file_id: str | None = None) -> AdapterResult:
+        return AdapterResult(
+            external_message_id=str(body.get("message_id"))
+            if body.get("message_id")
+            else None,
+            sent_at=datetime.now(UTC),
+            raw={"message_id": body.get("message_id"), "file_id": file_id},
+        )
+
+
+def _upload_file_id(upload: dict[str, Any]) -> str:
+    """استخراج file_id از پاسخ upload_file؛ خطا در صورت شکلی نبودن پاسخ.
+
+    مستند سفیر خروجی را ``{file_id, error}`` تعریف می‌کند.
+    """
+    error = upload.get("error")
+    if error:
+        items = error if isinstance(error, list) else [error]
+        raise _error_to_send_error(items)
+    file_id = upload.get("file_id")
+    if not file_id:
+        raise PermanentSendError(
+            "safir_upload_shape",
+            "پاسخ upload_file فیلد file_id ندارد؛ پاسخ خام در detail.",
+            detail={"body": upload},
+        )
+    return str(file_id)
+
+
+def _maybe_safe_replay(exc: UnknownSendError, idempotency_key: str | None) -> Exception:
+    """timeout روی send_message سفیر با request_id ⇒ TRANSIENT (نه UNKNOWN).
+
+    مبنا (مستند رسمی سفیر): «در صورتی که همان request_id دوباره ارسال شود →
+    پیام تکراری ارسال نمی‌شود.» بنابراین retry همان آیتم صف «هرگز دوبل نمی‌فرستد»
+    و طبق نگاشت خطا، چنین timeout‌ی موقت (RETRY) طبقه‌بندی می‌شود، نه مبهم.
+    فقط وقتی کلید idempotency در دسترس نباشد (مثلاً probe بدون کلید)، محافظه‌کارانه
+    UNKNOWN باقی می‌ماند (FR-032).
+    """
+    if idempotency_key:
+        return TransientSendError(
+            "safir_timeout_safe_replay",
+            f"timeout سفیر؛ replay همان request_id رسماً ایمن است: {exc}",
+        )
+    return exc
+
+
+def _error_to_send_error(error_data: list[Any]) -> Exception:
+    """ترجمهٔ ErrorInfo سفیر به سه کلاس خطای سیستم (FR-030)."""
+    first = error_data[0] if isinstance(error_data, list) else error_data
+    code = int(first.get("code", 0))
+    name = _ERROR_NAMES.get(code, f"SafirError{code}")
+    description = str(first.get("description") or "")[:300]
+    if code in _TRANSIENT_CODES:
+        return TransientSendError(
+            f"safir_{name}",
+            f"خطای موقت سفیر ({code}): {description}",
+            # کد ۳ RateLimitExceeded است؛ مستند سفیر مقدار دقیق retry_after
+            # نمی‌دهد → محافظه‌کارانه ۶۰ ثانیهٔ پیش‌فرض پاس می‌شود.
+            retry_after_s=60 if code == 3 else None,
+            detail={"error_data": error_data},
+        )
+    return PermanentSendError(
+        f"safir_{name}",
+        _permanent_hint(code, description),
+        detail={"error_data": error_data},
+    )
+
+
+def _permanent_hint(code: int, description: str) -> str:
+    if code == 8:
+        return f"شمارهٔ مقصد نامعتبر است (سفیر/InvalidPhone): {description}"
+    if code == 17:
+        return (
+            "مشتری اکانت بله ندارد (سفیر/NotBaleUser)؛ مخاطب را به‌عنوان "
+            f"غیرقابل‌استفاده در بله علامت بزنید: {description}"
+        )
+    if code == 20:
+        return (
+            "اعتبار حساب کسب‌وکار بله کافی نیست (سفیر/PaymentRequired)؛ از پنل "
+            f"پنل کسب‌وکار شارژ کنید: {description}"
+        )
+    if code == 21:
+        return (
+            "به سقف تعداد مخاطبین بازو رسیده‌اید (سفیر/MaximumContactLimitReached): "
+            f"{description}"
+        )
+    return f"خطای قطعی سفیر ({code}): {description}"
