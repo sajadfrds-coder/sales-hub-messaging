@@ -20,7 +20,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from sales_hub_messaging.adapters.http_base import BaseHttpAdapter, _HttpError
+from sales_hub_messaging.adapters.http_base import (
+    BaseHttpAdapter,
+    _HttpError,
+    upload_timeout_s,
+)
 from sales_hub_messaging.config import RubikaSettings
 from sales_hub_messaging.domain.enums import Channel
 from sales_hub_messaging.domain.ports import (
@@ -58,12 +62,14 @@ class RubikaAdapter(MessagingAdapter, BaseHttpAdapter):
         self, to: str, file_path: Path, caption: str = "", *,
         idempotency_key: str | None = None,
     ) -> AdapterResult:
-        self.capabilities.check_document_size(file_path.stat().st_size)
+        stat = file_path.stat()
+        self.capabilities.check_document_size(stat.st_size)
         with file_path.open("rb") as fh:
             try:
                 upload = await self._post(
                     "upload",
                     files={"file": (file_path.name, fh, "application/pdf")},
+                    timeout_s=upload_timeout_s(stat.st_size),
                 )
             except _HttpError as exc:
                 raise _to_rubika_error(exc) from exc
@@ -87,6 +93,19 @@ class RubikaAdapter(MessagingAdapter, BaseHttpAdapter):
         # getUpdates با start_id نامعتبر/بدون رویداد برای سلامت توکن استفاده می‌شود؛
         # برای پرهیز از مصرف، سلامت با اولین ارسال واقعی هم سنجیده می‌شود.
         return True
+
+    async def verify_credentials(self) -> tuple[bool, str]:
+        """روبیکا متد getMe ندارد؛ تأیید ساختار اعتبارنامه + توضیح صادقانه.
+
+        تأیید نهایی (توکن معتبر/نامعتبر) با اولین ارسال probe مشخص می‌شود.
+        """
+        if not self._client.base_url:
+            return False, "توکن روبیکا تنظیم نشده است"
+        return (
+            True,
+            "توکن روبیکا ذخیره شد؛ روبیکا متد getMe ندارد — تأیید نهایی با اولین "
+            "ارسال probe انجام می‌شود (probe --channel rubika).",
+        )
 
     @staticmethod
     def _result(body: dict) -> AdapterResult:

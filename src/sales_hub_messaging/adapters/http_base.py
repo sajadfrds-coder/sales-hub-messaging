@@ -25,6 +25,19 @@ from sales_hub_messaging.domain.ports import (
 logger = logging.getLogger(__name__)
 
 
+# حداقل نرخ آپلود فرضی برای محاسبهٔ timeout فایل‌های بزرگ (بایت/ثانیه).
+# لینک‌های کند (مثلاً ۲۰۰KB/s) نباید آپلود ۵۰MB را به UNKNOWN بکشانند.
+UPLOAD_ASSUMED_BPS = 200_000
+
+
+def upload_timeout_s(size_bytes: int, base_s: float = 25.0) -> float:
+    """timeout مقیاس‌پذیر برای آپلود فایل — رفع باگ تاریخی این پروژه:
+    timeout ثابت ۲۵s روی فایل بزرگ/لینک کند به WriteTimeout (و در نتیجه
+    UNKNOWN غیرضروری) می‌انجامید؛ برای آپلود، timeout با حجم فایل کشیده می‌شود.
+    """
+    return max(base_s, size_bytes / UPLOAD_ASSUMED_BPS)
+
+
 class BaseHttpAdapter:
     def __init__(
         self,
@@ -55,9 +68,15 @@ class BaseHttpAdapter:
         json: dict[str, Any] | None = None,
         data: dict[str, Any] | None = None,
         files: dict[str, Any] | None = None,
+        timeout_s: float | None = None,
     ) -> dict[str, Any]:
+        request_timeout = (
+            httpx.Timeout(timeout_s, connect=5.0, pool=5.0) if timeout_s else None
+        )
         try:
-            response = await self._client.post(path, json=json, data=data, files=files)
+            response = await self._client.post(
+                path, json=json, data=data, files=files, timeout=request_timeout
+            )
         except httpx.ConnectTimeout as exc:
             raise TransientSendError("connect_timeout", str(exc)) from exc
         except httpx.ConnectError as exc:
