@@ -19,7 +19,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -78,7 +78,7 @@ class BaleAdapter(MessagingAdapter, BaseHttpAdapter):
         try:
             body = await self._post("sendMessage", json={"chat_id": to, "text": text})
         except _HttpError as exc:
-            raise _to_bale_error(exc)
+            raise _to_bale_error(exc) from exc
         return self._result(body)
 
     async def send_document(
@@ -92,12 +92,12 @@ class BaleAdapter(MessagingAdapter, BaseHttpAdapter):
             # مستند API کسب‌وکاری: ارسال فایل فقط با file_id (نه multipart/URL)
             file_id = await self._bootstrap_file_id(file_path, stat)
             try:
-                body = await self._post(
-                    "sendDocument",
-                    data={"chat_id": to, "document": file_id, **({"caption": caption} if caption else {})},
-                )
+                payload: dict = {"chat_id": to, "document": file_id}
+                if caption:
+                    payload["caption"] = caption
+                body = await self._post("sendDocument", data=payload)
             except _HttpError as exc:
-                raise _to_bale_error(exc)
+                raise _to_bale_error(exc) from exc
             return self._result(body)
         with file_path.open("rb") as fh:
             try:
@@ -107,13 +107,13 @@ class BaleAdapter(MessagingAdapter, BaseHttpAdapter):
                     files={"document": (file_path.name, fh, "application/pdf")},
                 )
             except _HttpError as exc:
-                raise _to_bale_error(exc)
+                raise _to_bale_error(exc) from exc
         return self._result(body)
 
     async def health_check(self) -> bool:
         try:
             body = await self._post("getMe")
-        except Exception:
+        except Exception:  # noqa: BLE001 — هر خطایی یعنی کانال ناسالم است
             return False
         return bool(body.get("ok"))
 
@@ -133,13 +133,13 @@ class BaleAdapter(MessagingAdapter, BaseHttpAdapter):
         assert self._upload_client is not None  # در __init__ تضمین شده است
         with file_path.open("rb") as fh:
             try:
-                body = await self._upload_client._post(  # noqa: SLF001 — لاین داخلی همین کلاس
+                body = await self._upload_client._post(
                     "sendDocument",
                     data={"chat_id": self._settings.upload_chat_id},
                     files={"document": (file_path.name, fh, "application/pdf")},
                 )
             except _HttpError as exc:
-                raise _to_bale_error(exc)
+                raise _to_bale_error(exc) from exc
         result = body.get("result") or {}
         document = result.get("document") or {}
         file_id = document.get("file_id")
@@ -161,7 +161,7 @@ class BaleAdapter(MessagingAdapter, BaseHttpAdapter):
         result = body.get("result") or {}
         return AdapterResult(
             external_message_id=str(result.get("message_id")) if result.get("message_id") else None,
-            sent_at=datetime.now(timezone.utc),
+            sent_at=datetime.now(UTC),
             raw=_strip_chat(body),
         )
 
@@ -180,11 +180,14 @@ def _to_bale_error(exc: _HttpError) -> Exception:
     # خطاهای سطح‌بدنهٔ تلگرام‌مانند: {ok:false, error_code, description}
     error_code = body.get("error_code") or exc.status_code
     description = str(body.get("description", ""))[:300]
-    retry_after = _retry_after(body)
     if error_code == 429:
         return TransientSendError(
-            "bale_rate_limited", description, retry_after_s=retry_after, detail=exc.detail
+            "bale_rate_limited", description, retry_after_s=_retry_after(body), detail=exc.detail
         )
+    if isinstance(error_code, int) and error_code >= 500:
+        # خطای سرور بله (InternalServerError و ۵xxهای مشابه) موقت است؛
+        # کلاس‌بندی قبلی این شاخه به‌عنوان Permanent بود (باگ).
+        return TransientSendError(f"bale_{error_code}", description, detail=exc.detail)
     return PermanentSendError(f"bale_{error_code}", description, detail=exc.detail)
 
 

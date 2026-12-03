@@ -17,7 +17,7 @@ import asyncio
 import json
 import logging
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from sales_hub_messaging import security
@@ -87,7 +87,13 @@ async def _cmd_reaper(_args: argparse.Namespace) -> None:
         await pool.close()
 
 
-async def _cmd_api(args: argparse.Namespace) -> None:
+def _cmd_api(args: argparse.Namespace) -> None:
+    """اجرای API داخلی — تابع sync است؛ ``uvicorn.run`` خودش event loop می‌سازد.
+
+    ⚠️ این تابع نباید داخل ``asyncio.run`` اجرا شود (باگ تاریخی این پروژه):
+    ``uvicorn.run`` یک event loop جدید می‌سازد و اجرای آن داخل loopِ در حال
+    اجرا با ``RuntimeError: This event loop is already running`` شکست می‌خورد.
+    """
     import uvicorn
 
     from sales_hub_messaging.api.app import build_app
@@ -114,7 +120,7 @@ async def _cmd_probe(args: argparse.Namespace) -> None:
         print(f"کانال {args.channel} فعال/پیکربندی نشده است.", file=sys.stderr)
         sys.exit(2)
 
-    started = datetime.now(timezone.utc)
+    started = datetime.now(UTC)
     try:
         if args.file:
             result = await adapter.send_document(args.to, Path(args.file), args.caption or "")
@@ -123,7 +129,7 @@ async def _cmd_probe(args: argparse.Namespace) -> None:
     except Exception as exc:  # noqa: BLE001
         print(f"FAILED: {type(exc).__name__}: {exc}", file=sys.stderr)
         sys.exit(1)
-    elapsed = (datetime.now(timezone.utc) - started).total_seconds()
+    elapsed = (datetime.now(UTC) - started).total_seconds()
     print(
         json.dumps(
             {
@@ -190,7 +196,12 @@ def main(argv: list[str] | None = None) -> None:
     parser = build_parser()
     args = parser.parse_args(argv)
     _setup_logging(args.verbose)
-    asyncio.run(args.func(args))
+    # دستورهای sync (مثل ``api`` که خودش uvicorn.run و در نتیجه event loop
+    # می‌سازد) مستقیم اجرا می‌شوند؛ فقط coroutineها با asyncio.run.
+    if asyncio.iscoroutinefunction(args.func):
+        asyncio.run(args.func(args))
+    else:
+        args.func(args)
 
 
 if __name__ == "__main__":
