@@ -38,57 +38,112 @@ from sales_hub_messaging.domain.ports import (
     UnknownSendError,
 )
 from sales_hub_messaging.sending import outbox
+from sales_hub_messaging.tenancy.adapters import TenantAdapterRegistry
 
 logger = logging.getLogger(__name__)
 
 CONTACT_MIN_GAP_S = 2.0
 
 
+# ------------------------------------------------------------------ provider
+
+
+class _AdapterProvider:
+    """تأمین آداپتور: دیکشنری ایستا (legacy) یا registry چندمستأجری.
+
+    هر دو مسیر همان قرارداد را می‌دهند؛ worker از جزئیات مستأجری بی‌خبر است:
+      * ایستا → همان آداپتورهای سراسری Settings (استقرار تک‌کاربره).
+      * registry → آداپتور اختصاصی «همان مستأجرِ آیتم صف» با کش/ساخت تنباً؛
+        نبود اتصال برای مستأجر = PermanentSendError (FAILED، نه retry).
+    """
+
+    def __init__(
+        self,
+        adapters: dict[Channel, MessagingAdapter] | TenantAdapterRegistry,
+    ) -> None:
+        self._static: dict[Channel, MessagingAdapter] | None = None
+        self._registry: TenantAdapterRegistry | None = None
+        if isinstance(adapters, TenantAdapterRegistry):
+            self._registry = adapters
+        else:
+            self._static = adapters
+
+    @property
+    def channels(self) -> list[Channel]:
+        return list(self._static) if self._static is not None else list(Channel)
+
+    async def get(self, tenant_id: str, channel: Channel) -> MessagingAdapter:
+        if self._static is not None:
+            try:
+                return self._static[channel]
+            except KeyError as exc:
+                raise PermanentSendError(
+                    "channel_not_configured",
+                    f"کانال {channel.value} در این worker فعال نیست.",
+                ) from exc
+        assert self._registry is not None
+        return await self._registry.get(tenant_id, channel)
+
+    async def close(self) -> None:
+        if self._registry is not None:
+            await self._registry.close_all()
+        elif self._static is not None:
+            for adapter in self._static.values():
+                try:
+                    await adapter.close()
+                except Exception:  # shutdown best-effort
+                    logger.warning("بستن آداپتور ناموفق بود", exc_info=True)
+
+
 class SendWorker:
     def __init__(
         self,
         pool: asyncpg.Pool,
-        adapters: dict[Channel, MessagingAdapter],
+        adapters: dict[Channel, MessagingAdapter] | TenantAdapterRegistry,
         settings: Settings,
     ) -> None:
         self._pool = pool
-        self._adapters = adapters
+        self._provider = _AdapterProvider(adapters)
         self._settings = settings
         self._worker_id = f"send-{id(self):x}"
-        self._channel_locks: dict[Channel, asyncio.Lock] = {
-            ch: asyncio.Lock() for ch in adapters
-        }
-        self._last_send: dict[Channel, float] = {}
+        self._channel_locks: dict[tuple[str, Channel], asyncio.Lock] = {}
+        self._last_send: dict[tuple[str, Channel], float] = {}
         self._stopping = asyncio.Event()
 
     # ------------------------------------------------------------------ control
 
     async def run_forever(self, channels: Sequence[Channel] | None = None) -> None:
-        active = [ch for ch in (channels or list(self._adapters)) if ch in self._adapters]
-        if not active:
+        if channels is None:
+            channels = self._provider.channels
+        if not channels:
             raise RuntimeError("کانال فعالی برای این worker پیکربندی نشده است")
 
-        for ch in active:
-            await self._adapters[ch].start()
-            healthy = await self._adapters[ch].health_check()
-            logger.info("channel=%s health=%s", ch.value, healthy)
+        if self._provider._static is not None:  # مسیر ایستا
+            for ch in channels:
+                adapter = await self._provider.get("", ch)
+                await adapter.start()
+                healthy = await adapter.health_check()
+                logger.info("channel=%s health=%s", ch.value, healthy)
+        # مسیر چندمستأجری: آداپتورها تنباً و در «اولین ارسال واقعی» ساخته و
+        # start می‌شوند (هر مستأجر اتصال خودش را دارد؛ health زندهٔ هر اتصال
+        # در فاز onboarding همین مستأجر verify شده است).
 
         logger.info(
-            "send-worker started channels=%s worker=%s",
-            [c.value for c in active],
+            "send-worker started channels=%s worker=%s multi_tenant=%s",
+            [c.value for c in channels],
             self._worker_id,
+            self._provider._registry is not None,
         )
         while not self._stopping.is_set():
             try:
-                processed = await self._tick(active)
+                processed = await self._tick(channels)
             except Exception:
                 logger.exception("tick ناموفق")
                 processed = 0
             if processed == 0:
                 await asyncio.sleep(self._settings.worker.poll_interval_s)
 
-        for ch in active:
-            await self._adapters[ch].close()
+        await self._provider.close()
         logger.info("send-worker stopped")
 
     async def stop(self) -> None:
@@ -106,12 +161,14 @@ class SendWorker:
 
     async def _process_item(self, item: dict[str, Any] | asyncpg.Record) -> None:
         channel = Channel(item["platform"])
-        adapter = self._adapters[channel]
+        # asyncpg.Record و dict هر دو Mapping هستند؛ نبود کلید یعنی مسیر ایستا
+        tenant_id = str(item["tenant_id"]) if "tenant_id" in item else ""
+        adapter = await self._provider.get(tenant_id, channel)
         started = datetime.now(UTC)
         t0 = time.monotonic()
 
         try:
-            await self._pace(channel)
+            await self._pace(tenant_id, channel, adapter)
             handle = security.decrypt(item["handle_encrypted"])
             # شناسهٔ پایدار آیتم صف → کانال‌هایی که idempotency سمت سرور
             # دارند (سفیر بله: request_id) از آن برای replay ایمن استفاده می‌کنند.
@@ -232,16 +289,27 @@ class SendWorker:
             delay = max(delay, float(retry_after_s) + 1)
         return delay
 
-    async def _pace(self, channel: Channel) -> None:
-        """کنترل نرخ: قفل هر کانال + حداقل فاصله بین دو ارسال."""
-        min_interval = self._min_interval(channel)
-        async with self._channel_locks[channel]:
+    async def _pace(
+        self, tenant_id: str, channel: Channel, adapter: MessagingAdapter
+    ) -> None:
+        """کنترل نرخ: قفل (مستأجر، کانال) + حداقل فاصله بین دو ارسال.
+
+        کلید نرخ به تفکیک مستأجر است: نرخ ارسال یک مستأجر هرگز سهمیه/نرخ
+        مستأجر دیگر را قفل نمی‌کند. min_interval هر آداپتور از پیکربندی
+        «خودِ همان مستأجر» می‌آید؛ fallback پیش‌فرض سراسری Settings است.
+        """
+        key = (tenant_id, channel)
+        lock = self._channel_locks.setdefault(key, asyncio.Lock())
+        min_interval = float(
+            getattr(adapter, "min_interval_s", None) or self._min_interval(channel)
+        )
+        async with lock:
             now = time.monotonic()
-            last = self._last_send.get(channel)
+            last = self._last_send.get(key)
             wait = max(0.0, (last + min_interval) - now) if last else 0.0
             if wait > 0:
                 await asyncio.sleep(wait)
-            self._last_send[channel] = time.monotonic()
+            self._last_send[key] = time.monotonic()
 
     def _min_interval(self, channel: Channel) -> float:
         s = self._settings
