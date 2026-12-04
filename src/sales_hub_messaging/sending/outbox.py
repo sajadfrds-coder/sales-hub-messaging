@@ -24,6 +24,7 @@ from sales_hub_messaging.domain.enums import (
     ItemStatus,
     RequestStatus,
 )
+from sales_hub_messaging.tenancy.store import SYSTEM_TENANT_ID
 
 
 class InvalidTargetError(ValueError):
@@ -65,18 +66,20 @@ async def register_contact(
     handle_type: str = "chat_id",
     source: str = "crm_import",
     verify: bool = False,
+    tenant_id: str = SYSTEM_TENANT_ID,
 ) -> str:
-    """ثبت/به‌روزرسانی شناسهٔ ارتباطی مشتری — idempotent بر اساس (platform, handle)."""
+    """ثبت/به‌روزرسانی شناسهٔ ارتباطی مشتری — idempotent بر اساس
+    (tenant, platform, handle). هر مستأجر فضای handle مستقل خودش را دارد."""
     handle_hash = security.lookup_hash(handle)
     async with pool.acquire() as conn:
         row = await conn.fetchrow(
             """
             INSERT INTO customer_messenger_contacts
                 (crm_identity_id, platform, handle_type, handle_encrypted,
-                 handle_hash, status, source, verified_at)
+                 handle_hash, status, source, verified_at, tenant_id)
             VALUES ($1, $2, $3, $4, $5, $6, $7,
-                    CASE WHEN $6 = 'VERIFIED' THEN now() END)
-            ON CONFLICT (platform, handle_hash) DO UPDATE
+                    CASE WHEN $6 = 'VERIFIED' THEN now() END, $8)
+            ON CONFLICT (tenant_id, platform, handle_hash) DO UPDATE
                 SET crm_identity_id = EXCLUDED.crm_identity_id,
                     status = EXCLUDED.status,
                     verified_at = COALESCE(customer_messenger_contacts.verified_at,
@@ -91,6 +94,7 @@ async def register_contact(
             handle_hash,
             "VERIFIED" if verify else "PENDING",
             source,
+            tenant_id,
         )
         return row["id"]
 
@@ -138,19 +142,24 @@ async def create_send_request(
     created_by: str,
     crm_opportunity_id: str | None = None,
     queue_now: bool = True,
+    tenant_id: str = SYSTEM_TENANT_ID,
 ) -> tuple[str, bool]:
     """ایجاد درخواست + آیتم‌های صف در یک تراکنش.
 
     idempotent: اگر کلید تکراری باشد، شناسهٔ درخواست موجود برگردانده می‌شود
     و هیچ ردیف جدیدی ساخته نمی‌شود (FR-028 / AT-09).
+
+    tenant_id: همهٔ ردیف‌ها (targets/items/CRM sync) به این مستأجر گره
+    می‌خورند؛ برای جلوگیری از برخورد بین مستأجران، idempotency_key باید در
+    دامنهٔ هر مستأجر یکتا باشد (کلید را با شناسهٔ مستأگر پیشوند کنید).
     """
     async with pool.acquire() as conn, conn.transaction():
         inserted = await conn.fetchrow(
             """
                 INSERT INTO send_requests
                     (idempotency_key, crm_identity_id, crm_opportunity_id,
-                     message_text, created_by, status)
-                VALUES ($1, $2, $3, $4, $5, $6)
+                     message_text, created_by, status, tenant_id)
+                VALUES ($1, $2, $3, $4, $5, $6, $7)
                 ON CONFLICT (idempotency_key) DO NOTHING
                 RETURNING id
                 """,
@@ -160,6 +169,7 @@ async def create_send_request(
             message_text,
             created_by,
             "QUEUED" if queue_now else "DRAFT",
+            tenant_id,
         )
         if inserted is None:  # تکراری → درخواست موجود را برگردان
             existing = await conn.fetchrow(
@@ -170,14 +180,18 @@ async def create_send_request(
 
         request_id: str = inserted["id"]
 
-        # اعتبارسنجی مقصدها: مالکیت هویت + وضعیت verified + رضایت فعال (FR-021)
+        # اعتبارسنجی مقصدها: مالکیت مستأجر + هویت + verified + رضایت فعال
+        # (FR-021) — مقصد متعلق به مستأجر دیگر از دید این مستأجر «یافت‌نشده»
+        # است تا شناسه‌های بین مستأجران قابل شمارش/نشت نباشند.
         for target in targets:
             contact = await conn.fetchrow(
                 """
                     SELECT platform, status, consent_status
-                    FROM customer_messenger_contacts WHERE id = $1
+                    FROM customer_messenger_contacts
+                    WHERE id = $1 AND tenant_id = $2
                     """,
                 target.contact_id,
+                tenant_id,
             )
             if contact is None:
                 raise InvalidTargetError(target.contact_id, "مقصد یافت نشد.")
@@ -211,14 +225,16 @@ async def create_send_request(
         for target in targets:
             target_row = await conn.fetchrow(
                 """
-                    INSERT INTO send_request_targets (request_id, contact_id, platform)
-                    VALUES ($1, $2, $3)
+                    INSERT INTO send_request_targets
+                        (request_id, contact_id, platform, tenant_id)
+                    VALUES ($1, $2, $3, $4)
                     ON CONFLICT (request_id, contact_id) DO UPDATE SET platform=$3
                     RETURNING id
                     """,
                 request_id,
                 target.contact_id,
                 target.platform.value,
+                tenant_id,
             )
             target_id = target_row["id"]
 
@@ -234,10 +250,12 @@ async def create_send_request(
                     """
                         INSERT INTO send_target_items
                             (request_id, target_id, request_item_id, platform, kind,
-                             caption, file_name, storage_key, size_bytes, ref_code, status)
-                        SELECT $1, $2, i.id, $3, 'document', $4, $5, $6, $7, $8, $9
+                             caption, file_name, storage_key, size_bytes, ref_code,
+                             status, tenant_id)
+                        SELECT $1, $2, i.id, $3, 'document', $4, $5, $6, $7, $8,
+                               $9, $10
                         FROM send_request_items i
-                        WHERE i.request_id = $1 AND i.document_version_id = $10
+                        WHERE i.request_id = $1 AND i.document_version_id = $11
                         ON CONFLICT (target_id, request_item_id) DO NOTHING
                         """,
                     request_id,
@@ -249,6 +267,7 @@ async def create_send_request(
                     file.size_bytes,
                     ref,
                     ItemStatus.PENDING.value,
+                    tenant_id,
                     file.document_version_id,
                 )
         return request_id, True
@@ -309,7 +328,7 @@ async def claim_due_items(
                 RETURNING sti.id, sti.request_id, sti.target_id, sti.platform,
                           sti.kind, sti.caption, sti.file_name, sti.storage_key,
                           sti.size_bytes, sti.ref_code, sti.attempt_count,
-                          c.handle_encrypted
+                          sti.tenant_id, c.handle_encrypted
                 """,
                 platforms,
                 worker_id,
@@ -393,17 +412,17 @@ async def finalize_item(
     async with pool.acquire() as conn, conn.transaction():
         await conn.execute(
             """
-                UPDATE send_target_items
-                SET status = $2,
-                    external_message_id = COALESCE($3, external_message_id),
-                    sent_at = CASE WHEN $2 = 'ACCEPTED' THEN now() ELSE sent_at END,
-                    finalized_at = now(),
-                    claimed_at = NULL, claimed_by = NULL,
-                    last_error_class = $4,
-                    last_error_code = $5,
-                    updated_at = now()
-                WHERE id = $1
-                """,
+            UPDATE send_target_items
+            SET status = $2,
+                external_message_id = COALESCE($3, external_message_id),
+                sent_at = CASE WHEN $2 = 'ACCEPTED' THEN now() ELSE sent_at END,
+                finalized_at = now(),
+                claimed_at = NULL, claimed_by = NULL,
+                last_error_class = $4,
+                last_error_code = $5,
+                updated_at = now()
+            WHERE id = $1
+            """,
             sti_id,
             status.value,
             external_message_id,
@@ -434,7 +453,7 @@ async def _maybe_create_crm_sync(conn: asyncpg.Connection, target_id: str) -> No
         """
         SELECT t.id AS target_id, t.platform, r.id AS request_id,
                r.idempotency_key, r.crm_identity_id, r.crm_opportunity_id,
-               r.message_text, r.created_by
+               r.message_text, r.created_by, r.tenant_id
         FROM send_request_targets t
         JOIN send_requests r ON r.id = t.request_id
         WHERE t.id = $1
@@ -483,6 +502,7 @@ async def _maybe_create_crm_sync(conn: asyncpg.Connection, target_id: str) -> No
     payload = {
         "event": "send_target_result",
         "generated_at": datetime.now(UTC).isoformat(),
+        "tenant_id": str(info["tenant_id"]),
         "crm_identity_id": info["crm_identity_id"],
         "crm_opportunity_id": info["crm_opportunity_id"],
         "platform": info["platform"],
@@ -505,14 +525,15 @@ async def _maybe_create_crm_sync(conn: asyncpg.Connection, target_id: str) -> No
     await conn.execute(
         """
         INSERT INTO crm_activity_sync
-            (target_id, idempotency_key, crm_identity_id, payload)
-        VALUES ($1, $2, $3, $4::jsonb)
+            (target_id, idempotency_key, crm_identity_id, payload, tenant_id)
+        VALUES ($1, $2, $3, $4::jsonb, $5)
         ON CONFLICT (target_id) DO NOTHING
         """,
         target_id,
         f"target:{target_id}",
         info["crm_identity_id"],
         json.dumps({"marker": marker, **payload}, ensure_ascii=False),
+        info["tenant_id"],
     )
 
 
