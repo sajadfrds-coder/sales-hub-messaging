@@ -16,11 +16,31 @@ from typing import Any
 from fastapi import Depends, FastAPI, Header, HTTPException, Response, status
 
 from sales_hub_messaging import __version__, security
+from sales_hub_messaging.api.onboarding import build_onboarding_router
 from sales_hub_messaging.config import Settings
 from sales_hub_messaging.domain.enums import Channel, ConsentEventType
 from sales_hub_messaging.sending import outbox
+from sales_hub_messaging.tenancy.store import SYSTEM_TENANT_ID, TenantNotFound, authenticate_api_key
 
 logger = logging.getLogger(__name__)
+
+
+class _LazyPool:
+    """پروکسی تنباً به pool — router از قبل از startup ساخته می‌شود."""
+
+    def __init__(self, app: FastAPI) -> None:
+        self._app = app
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._app.state.pool, name)
+
+
+class Requester:
+    """هرم کد درخواست: مدیر پلتفرم (توکن داخلی) یا مستأجر (کلید API)."""
+
+    def __init__(self, *, admin: bool, tenant_id: str) -> None:
+        self.admin = admin
+        self.tenant_id = tenant_id
 
 
 def build_app(settings: Settings | None = None) -> FastAPI:
@@ -34,6 +54,24 @@ def build_app(settings: Settings | None = None) -> FastAPI:
     ) -> None:
         if settings.api.internal_token and x_internal_token != settings.api.internal_token:
             raise HTTPException(status.HTTP_401_UNAUTHORIZED, "توکن داخلی نامعتبر است")
+
+    async def require_requester(
+        x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+        x_internal_token: str | None = Header(default=None, alias="X-Internal-Token"),
+    ) -> Requester:
+        """احراز هویت دووجهی: کلید API مستأجر (فاز R&D) یا توکن مدیر."""
+        if x_api_key:
+            if settings.api.internal_token and x_internal_token == settings.api.internal_token:
+                pass  # مدیر همزمان کلید هم فرستاده → مدیر می‌ماند
+            else:
+                try:
+                    tenant = await authenticate_api_key(app.state.pool, x_api_key)
+                except TenantNotFound as exc:
+                    raise HTTPException(status.HTTP_401_UNAUTHORIZED, str(exc)) from exc
+                return Requester(admin=False, tenant_id=tenant.id)
+        if settings.api.internal_token and x_internal_token != settings.api.internal_token:
+            raise HTTPException(status.HTTP_401_UNAUTHORIZED, "احراز هویت الزامی است")
+        return Requester(admin=True, tenant_id=SYSTEM_TENANT_ID)
 
     app = FastAPI(
         title="Sales Hub Messaging — Internal API",
@@ -56,6 +94,9 @@ def build_app(settings: Settings | None = None) -> FastAPI:
     async def _shutdown() -> None:
         await app.state.pool.close()
 
+    # Onboarding خودخدمت مستأجران (فاز R&D) — /api/v1/tenants و /api/v1/me/*
+    app.include_router(build_onboarding_router(_LazyPool(app), settings, require_token))
+
     # ------------------------------------------------------------------ health
 
     @app.get("/healthz", tags=["ops"])
@@ -71,12 +112,19 @@ def build_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/v1/contacts", status_code=201, tags=["contacts"])
     async def register_contact(
-        body: dict[str, Any], _: None = Depends(require_token)
+        body: dict[str, Any], requester: Requester = Depends(require_requester)
     ) -> dict[str, Any]:
         try:
             platform = Channel(body["platform"])
-        except ValueError as exc:
+        except (KeyError, ValueError) as exc:
             raise HTTPException(422, "platform نامعتبر است") from exc
+        # مدیر می‌تواند با tenant_id در بدنه به‌جای مستأجر خاص عمل کند؛
+        # مستأجر همیشه «خودش» است و هرگز نمی‌تواند مستأجر دیگری را بنویسد.
+        tenant_id = (
+            str(body.get("tenant_id") or requester.tenant_id)
+            if requester.admin
+            else requester.tenant_id
+        )
         contact_id = await outbox.register_contact(
             app.state.pool,
             crm_identity_id=body["crm_identity_id"],
@@ -85,6 +133,7 @@ def build_app(settings: Settings | None = None) -> FastAPI:
             handle_type=body.get("handle_type") or _default_handle_type(platform),
             source=body.get("source", "crm_import"),
             verify=bool(body.get("verify", False)),
+            tenant_id=tenant_id,
         )
         return {"contact_id": contact_id}
 
@@ -108,8 +157,15 @@ def build_app(settings: Settings | None = None) -> FastAPI:
         body: dict[str, Any],
         response: Response,
         idempotency_key: str = Header(alias="Idempotency-Key"),
-        _: None = Depends(require_token),
+        requester: Requester = Depends(require_requester),
     ) -> dict[str, Any]:
+        # مستأجر: Idempotency-Key در دامنهٔ او sandbox می‌شود تا دو مستأجر
+        # با یک کلید مشترک هرگز روی درخواست هم برخورد نکنند.
+        scoped_key = (
+            idempotency_key
+            if requester.admin
+            else f"{requester.tenant_id}:{idempotency_key}"
+        )
         try:
             files = [
                 outbox.FileIn(
@@ -135,7 +191,7 @@ def build_app(settings: Settings | None = None) -> FastAPI:
         try:
             request_id, created = await outbox.create_send_request(
                 app.state.pool,
-                idempotency_key=idempotency_key,
+                idempotency_key=scoped_key,
                 crm_identity_id=body["crm_identity_id"],
                 message_text=body.get("message_text", ""),
                 files=files,
@@ -143,9 +199,10 @@ def build_app(settings: Settings | None = None) -> FastAPI:
                 created_by=body.get("created_by", "unknown"),
                 crm_opportunity_id=body.get("crm_opportunity_id"),
                 queue_now=True,
+                tenant_id=requester.tenant_id,
             )
         except outbox.InvalidTargetError as exc:
-            # مقصد بدون رضایت/verify → ارسال ممنوع (AT-06)
+            # مقصد بدون رضایت/verify یا متعلق به مستأجر دیگر → ارسال ممنوع
             raise HTTPException(409, str(exc)) from exc
 
         if not created:
@@ -221,4 +278,3 @@ _EXAMPLE = """
   ]
 }
 """
-"
