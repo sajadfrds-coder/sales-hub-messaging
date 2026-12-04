@@ -20,7 +20,8 @@ from sales_hub_messaging.crm.payamgostar import (
     PayamgostarCrmGateway,
     render_business_note,
 )
-from sales_hub_messaging.domain.ports import CrmError
+from sales_hub_messaging.domain.ports import CrmError, CrmGateway
+from sales_hub_messaging.tenancy.crm import TenantCrmResolver
 
 logger = logging.getLogger(__name__)
 
@@ -39,16 +40,26 @@ SET status = 'SYNCING', claimed_at = now(), claimed_by = $1,
 FROM due
 WHERE s.id = due.id
 RETURNING s.id, s.target_id, s.idempotency_key, s.crm_identity_id,
-          s.payload, s.attempt_count, s.max_attempts
+          s.tenant_id, s.payload, s.attempt_count, s.max_attempts
 """
 
 
 class CrmSyncWorker:
     def __init__(
-        self, pool: asyncpg.Pool, gateway: PayamgostarCrmGateway, settings: Settings
+        self,
+        pool: asyncpg.Pool,
+        gateway: PayamgostarCrmGateway | None,
+        settings: Settings,
+        resolver: TenantCrmResolver | None = None,
     ) -> None:
+        """``gateway`` = استقرار تک‌کاربره (Settings)؛ ``resolver`` = فاز R&D
+        چندمستأجری (سرور پیام‌گستر «خودِ هر مستأجر»؛ برای مستأجرِ system به
+        gateway سراسری fallback می‌کند). هر دو را دادن یعنی مستأجرِ system
+        از gateway سراسری و بقیه از پیکربندی خودشان استفاده می‌کنند.
+        """
         self._pool = pool
         self._gateway = gateway
+        self._resolver = resolver
         self._settings = settings
         self._worker_id = f"crm-{id(self):x}"
         self._stopping = asyncio.Event()
@@ -80,11 +91,21 @@ class CrmSyncWorker:
             )
             return list(rows)
 
+    async def _resolve_gateway(self, row: asyncpg.Record) -> CrmGateway:
+        """گیت‌وی «همان مستأجری که ارسال را انجام داده» — هر مستأجر سرور
+        پیام‌گستر خودش را دارد؛ سابقه در CRM درست همان مستأجر ثبت می‌شود.
+        """
+        if self._resolver is not None:
+            return await self._resolver.get(str(row["tenant_id"]))
+        assert self._gateway is not None
+        return self._gateway
+
     async def _process(self, row: asyncpg.Record) -> None:
         payload: dict[str, Any] = _loads(row["payload"])
         subject, content = render_business_note(payload)
         try:
-            crm_id = await self._gateway.save_business_note(
+            gateway = await self._resolve_gateway(row)
+            crm_id = await gateway.save_business_note(
                 identity_id=row["crm_identity_id"],
                 subject=subject,
                 content=content,

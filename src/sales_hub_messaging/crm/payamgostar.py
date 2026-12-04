@@ -126,6 +126,38 @@ class PayamgostarCrmGateway(CrmGateway):
         """بهترین تلاش: اگر کلاینت هنوز ساخته نشده فقط False برمی‌گرداند."""
         return operation in self._operations
 
+    async def verify_connection(self) -> tuple[bool, str]:
+        """تأیید اتصال برای onboarding مستأجر (فاز R&D) — best-effort.
+
+        ۱) WSDL بارگذاری می‌شود (نشانی سرور/گواهی/دسترسی شبکه تایید می‌شود).
+        ۲) نام سرویس‌های موجود گزارش می‌شود (SaveBusinessNote و استعلام‌ها).
+
+        ⚠️ «اعتبار username/password» فقط با اولین فراخوانی واقعی SOAP قطعی
+        می‌شود؛ این متد اتصال/نشانی را تایید می‌کند و فهرست سرویس‌ها را
+        برمی‌گرداند تا خطای پیکربندی واضح باشد. خطای احراز هویت در اولین
+        ثبت سابقه با پیام روشن به NEEDS_REVIEW می‌رود (بدون retry).
+        """
+        def _check() -> set[str]:
+            _, operations = self._ensure_client()
+            return operations
+
+        try:
+            operations = await asyncio.to_thread(_check)
+        except ImportError as exc:
+            return False, str(exc)
+        except Exception as exc:  # noqa: BLE001 — WSDL/شبکه/اعتبار
+            return False, f"بارگذاری WSDL ناموفق بود: {exc}"
+
+        has_save = "SaveBusinessNote" in operations
+        summary = ", ".join(sorted(operations)[:8]) or "(بدون سرویس)"
+        detail = f"WSDL معتبر است؛ سرویس‌ها: {summary}"
+        if not has_save:
+            detail += (
+                " — ⚠️ سرویس SaveBusinessNote در WSDL یافت نشد؛ "
+                "نشانی/نسخهٔ سرویس را بررسی کنید."
+            )
+        return True, detail
+
 
 def _append_marker(subject: str, marker: str) -> str:
     """نشانهٔ dedup در انتهای Subject — retryهای SOAP نوت تکراری را قابل تشخیص می‌کنند."""
