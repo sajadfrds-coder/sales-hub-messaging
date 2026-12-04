@@ -1,0 +1,68 @@
+"""Resolver گیت‌وی CRM «هر مستأجر» (فاز R&D).
+
+هر مستأگر سرور پیام‌گستر خودش را وارد می‌کند (WSDL + حساب سرویس). این
+ماژول در ``CrmSyncWorker`` برای هر ردیف صف، گیت‌وی مربوط به «همان مستأجر»
+را می‌سازد/کش می‌کند. اگر مستأگر CRM ثبت نکرده باشد و CRM سراسری هم
+پیکربندی نشده باشد، خطا به‌عنوان NEEDS_REVIEW ثبت می‌شود — نه retry بی‌پایان.
+
+⚠️ قاعدهٔ طلایی حفظ می‌شود: خطای CRM هرگز باعث ارسال مجدد پیام نمی‌شود؛
+این resolver فقط «مقصد ثبت سابقه» را تعیین می‌کند.
+"""
+
+from __future__ import annotations
+
+import logging
+
+import asyncpg
+
+from sales_hub_messaging.config import CrmSettings, Settings
+from sales_hub_messaging.crm.payamgostar import PayamgostarCrmGateway
+from sales_hub_messaging.domain.ports import CrmError, CrmGateway
+from sales_hub_messaging.tenancy import store
+from sales_hub_messaging.tenancy.store import SYSTEM_TENANT_ID
+
+logger = logging.getLogger(__name__)
+
+
+class TenantCrmResolver:
+    """(tenant_id) → CrmGateway با کش درون‌پردازشی."""
+
+    def __init__(self, pool: asyncpg.Pool, settings: Settings) -> None:
+        self._pool = pool
+        self._settings = settings
+        self._cache: dict[str, CrmGateway] = {}
+
+    async def get(self, tenant_id: str) -> CrmGateway:
+        """گیت‌وی CRM مستأجر؛ نبود پیکربندی = CrmError قطعی (NEEDS_REVIEW)."""
+        gateway = self._cache.get(tenant_id)
+        if gateway is not None:
+            return gateway
+        config = await store.get_crm_config(self._pool, tenant_id)
+        if config is not None:
+            gateway = PayamgostarCrmGateway(
+                CrmSettings(
+                    wsdl_url=config["wsdl_url"],
+                    username=config["username"],
+                    password=config["password"],
+                    crm_object_type_code=config["crm_object_type_code"],
+                    timeout_s=self._settings.crm.timeout_s,
+                )
+            )
+        elif tenant_id == SYSTEM_TENANT_ID and self._settings.crm.wsdl_url:
+            # استقرار تک‌کاربره: CRM سراسری از Settings (سازگاری رو به عقب)
+            gateway = PayamgostarCrmGateway(self._settings.crm)
+        else:
+            raise CrmError(
+                "crm_not_configured",
+                f"مستأجر {tenant_id[:8]} پیکربندی CRM ثبت نکرده است؛ "
+                "از پنل/API (PUT /api/v1/me/crm-config) ثبت و verify کنید.",
+                transient=False,
+            )
+        self._cache[tenant_id] = gateway
+        return gateway
+
+    async def invalidate(self, tenant_id: str) -> None:
+        self._cache.pop(tenant_id, None)
+
+    async def close_all(self) -> None:
+        self._cache.clear()
