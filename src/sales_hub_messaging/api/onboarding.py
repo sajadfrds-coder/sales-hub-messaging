@@ -1,0 +1,294 @@
+"""Onboarding خودخدمت مستأجران (فاز R&D).
+
+جریان کامل «هر کس با API خودش و سرور پیام‌گستر خودش وصل شود»:
+
+    ۱) مدیر پلتفرم یک مستأجر می‌سازد (X-Internal-Token):
+         POST /api/v1/tenants  →  tenant_id + api_key (یک‌بار نمایش)
+    ۲) مستأجر اعتبارنامه‌های کانال‌های خودش را وارد می‌کند (X-API-Key):
+         PUT  /api/v1/me/connections   →  ذخیرهٔ رمزنگاری‌شده + verify زنده
+    ۳) مستأگر سرور پیام‌گستر خودش را وارد می‌کند (X-API-Key):
+         PUT  /api/v1/me/crm-config    →  ذخیرهٔ رمزنگاری‌شده + verify (WSDL)
+    ۴) مستأجر مشتریان/مقصدها و درخواست‌های ارسال خودش را ثبت می‌کند؛
+       سابقه در «CRM همان مستأجر» ثبت می‌شود.
+
+امنیت:
+* کلید API فقط به‌صورت sha256 ذخیره می‌شود؛ plaintext فقط هنگام صدور.
+* اعتبارنامه‌های کانال و CRM با Fernet (MASTER_KEY) رمزنگاری می‌شوند.
+* هیچ endpoint مقدار حساس را برنمی‌گرداند.
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+from fastapi import APIRouter, Depends, Header, HTTPException, status
+
+from sales_hub_messaging.config import CrmSettings, Settings
+from sales_hub_messaging.crm.payamgostar import PayamgostarCrmGateway
+from sales_hub_messaging.domain.enums import Channel
+from sales_hub_messaging.sending import outbox
+from sales_hub_messaging.tenancy import store
+from sales_hub_messaging.tenancy.adapters import build_adapter
+from sales_hub_messaging.tenancy.store import Tenant
+
+logger = logging.getLogger(__name__)
+
+
+def build_onboarding_router(
+    pool: Any, settings: Settings, require_internal_token: Any
+) -> APIRouter:
+    """ساخت router onboarding — به app اصلی متصل می‌شود.
+
+    ``require_internal_token`` همان dependency توکن مدیر پلتفرم است که در
+    ``api.app`` تعریف شده (تکرار منطق احراز هویت در دو جا ممنوع).
+    """
+    router = APIRouter(prefix="/api/v1", tags=["tenancy"])
+
+    async def require_tenant(
+        x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+    ) -> Tenant:
+        """احراز هویت مستأجر با کلید API خودش."""
+        if not x_api_key:
+            raise HTTPException(
+                status.HTTP_401_UNAUTHORIZED, "هدر X-API-Key الزامی است"
+            )
+        try:
+            return await store.authenticate_api_key(pool, x_api_key)
+        except store.TenantNotFound as exc:
+            raise HTTPException(status.HTTP_401_UNAUTHORIZED, str(exc)) from exc
+
+    # -------------------------------------------------- مدیر پلتفرم (admin)
+
+    @router.post(
+        "/tenants",
+        status_code=201,
+        summary="ساخت مستأجر جدید (مدیر پلتفرم) و صدور اولین کلید API",
+    )
+    async def create_tenant(
+        body: dict[str, Any], _: None = Depends(require_internal_token)
+    ) -> dict[str, Any]:
+        display_name = str(body.get("display_name") or "").strip()
+        if not display_name:
+            raise HTTPException(422, "display_name الزامی است")
+        try:
+            tenant, api_key = await store.create_tenant(
+                pool,
+                display_name=display_name,
+                slug=body.get("slug"),
+            )
+        except ValueError as exc:
+            raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+        # ⚠️ plaintext کلید فقط همین یک‌بار برمی‌گردد؛ در DB فقط sha256 است.
+        return {
+            "tenant_id": tenant.id,
+            "slug": tenant.slug,
+            "display_name": tenant.display_name,
+            "api_key": api_key,
+            "warning": "این کلید فقط یک‌بار نمایش داده می‌شود؛ آن را ذخیره کنید.",
+        }
+
+    @router.get("/tenants", summary="فهرست مستأجران (مدیر پلتفرم)")
+    async def list_tenants(_: None = Depends(require_internal_token)) -> dict[str, Any]:
+        tenants = await store.list_tenants(pool)
+        return {
+            "tenants": [
+                {
+                    "id": t.id,
+                    "slug": t.slug,
+                    "display_name": t.display_name,
+                    "status": t.status,
+                }
+                for t in tenants
+            ]
+        }
+
+    @router.post(
+        "/tenants/{tenant_id}/api-keys",
+        status_code=201,
+        summary="صدور کلید API جدید برای مستأجر (مدیر پلتفرم)",
+    )
+    async def issue_key(
+        tenant_id: str,
+        body: dict[str, Any],
+        _: None = Depends(require_internal_token),
+    ) -> dict[str, Any]:
+        try:
+            await store.get_tenant(pool, tenant_id)
+        except store.TenantNotFound as exc:
+            raise HTTPException(404, str(exc)) from exc
+        key = await store.issue_api_key(
+            pool, tenant_id, label=str(body.get("label") or "manual")
+        )
+        return {"api_key": key, "warning": "این کلید فقط یک‌بار نمایش داده می‌شود."}
+
+    # ------------------------------------------------ مستأجر: اتصال کانال‌ها
+
+    @router.put(
+        "/me/connections",
+        summary="ثبت/به‌روزرسانی اعتبارنامهٔ یک کانال + verify زنده",
+    )
+    async def upsert_connection(
+        body: dict[str, Any], tenant: Tenant = Depends(require_tenant)
+    ) -> dict[str, Any]:
+        try:
+            platform = Channel(str(body["platform"]))
+        except (KeyError, ValueError) as exc:
+            raise HTTPException(422, "platform نامعتبر است") from exc
+        credentials = body.get("credentials") or {}
+        if not isinstance(credentials, dict) or not credentials:
+            raise HTTPException(422, "credentials (object) الزامی است")
+
+        connection_id = await store.upsert_connection(
+            pool,
+            tenant.id,
+            platform,
+            credentials,
+            display_name=body.get("display_name"),
+        )
+
+        # verify زنده: آداپتور واقعی از «همان پیکربندی» ساخته می‌شود و
+        # متد بدون-هزینهٔ رسمی آن کانال (getMe و…) صدا زده می‌شود.
+        ok, detail = False, ""
+        try:
+            adapter = build_adapter(platform, credentials, settings)
+            try:
+                ok, detail = await adapter.verify_credentials()
+            finally:
+                await adapter.close()
+        except Exception as exc:  # noqa: BLE001 — خطای پیکربندی = DEGRADED
+            ok, detail = False, f"ساخت/تست آداپتور ناموفق بود: {exc}"
+        await store.mark_connection_verified(pool, connection_id, ok=ok, detail=detail)
+        return {
+            "connection_id": connection_id,
+            "platform": platform.value,
+            "verified": ok,
+            "detail": detail,
+        }
+
+    @router.get("/me/connections", summary="فهرست اتصال‌های کانال من")
+    async def list_my_connections(
+        tenant: Tenant = Depends(require_tenant),
+    ) -> dict[str, Any]:
+        return {"connections": await store.list_connections(pool, tenant.id)}
+
+    @router.delete("/me/connections/{platform}", summary="غیرفعال‌سازی یک کانال من")
+    async def disable_my_connection(
+        platform: str, tenant: Tenant = Depends(require_tenant)
+    ) -> dict[str, Any]:
+        try:
+            await store.disable_connection(pool, tenant.id, Channel(platform))
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except store.ConnectionNotFound as exc:
+            raise HTTPException(404, str(exc)) from exc
+        return {"disabled": platform}
+
+    # ---------------------------------------------- مستأجر: سرور پیام‌گستر
+
+    @router.put(
+        "/me/crm-config",
+        summary="ثبت/به‌روزرسانی سرور پیام‌گستر خودم + verify (WSDL)",
+    )
+    async def upsert_crm(
+        body: dict[str, Any], tenant: Tenant = Depends(require_tenant)
+    ) -> dict[str, Any]:
+        wsdl_url = str(body.get("wsdl_url") or "").strip()
+        username = str(body.get("username") or "").strip()
+        password = str(body.get("password") or "")
+        if not (wsdl_url and username and password):
+            raise HTTPException(422, "wsdl_url و username و password الزامی‌اند")
+        await store.upsert_crm_config(
+            pool,
+            tenant.id,
+            wsdl_url=wsdl_url,
+            username=username,
+            password=password,
+            crm_object_type_code=str(body.get("crm_object_type_code") or ""),
+        )
+        ok, detail = await PayamgostarCrmGateway(
+            CrmSettings(
+                wsdl_url=wsdl_url,
+                username=username,
+                password=password,
+                crm_object_type_code=str(body.get("crm_object_type_code") or ""),
+                timeout_s=settings.crm.timeout_s,
+            )
+        ).verify_connection()
+        await store.mark_crm_verified(pool, tenant.id, ok=ok, detail=detail)
+        return {"verified": ok, "detail": detail}
+
+    @router.get("/me/crm-config", summary="وضعیت سرور پیام‌گستر من (بدون رمزها)")
+    async def get_my_crm(tenant: Tenant = Depends(require_tenant)) -> dict[str, Any]:
+        view = await store.get_crm_status(pool, tenant.id)
+        if view is None:
+            raise HTTPException(404, "پیکربندی CRM هنوز ثبت نشده است")
+        return view
+
+    # ------------------------------------- مستأجر: مشتریان و رضایت (scoped)
+
+    @router.post(
+        "/me/contacts",
+        status_code=201,
+        summary="ثبت شناسهٔ ارتباطی مشتری در کانال من",
+    )
+    async def register_my_contact(
+        body: dict[str, Any], tenant: Tenant = Depends(require_tenant)
+    ) -> dict[str, Any]:
+        try:
+            platform = Channel(body["platform"])
+        except (KeyError, ValueError) as exc:
+            raise HTTPException(422, "platform نامعتبر است") from exc
+        handle = str(body.get("handle") or "").strip()
+        if not handle:
+            raise HTTPException(422, "handle الزامی است")
+        contact_id = await outbox.register_contact(
+            pool,
+            crm_identity_id=str(body["crm_identity_id"]),
+            platform=platform,
+            handle=handle,
+            handle_type=body.get("handle_type") or _default_handle_type(platform),
+            source=body.get("source", "tenant_api"),
+            verify=bool(body.get("verify", False)),
+            tenant_id=tenant.id,
+        )
+        return {"contact_id": contact_id}
+
+    @router.post(
+        "/me/contacts/{contact_id}/consent",
+        summary="ثبت رضایت/لغو مشتری (Start / اجازه / بلوک)",
+    )
+    async def my_contact_consent(
+        contact_id: str,
+        body: dict[str, Any],
+        tenant: Tenant = Depends(require_tenant),
+    ) -> dict[str, Any]:
+        from sales_hub_messaging.domain.enums import ConsentEventType
+
+        try:
+            event = ConsentEventType(body["action"])
+        except (KeyError, ValueError) as exc:
+            raise HTTPException(422, "action باید grant|revoke|started|block باشد") from exc
+        if not await _contact_belongs_to_tenant(pool, tenant.id, contact_id):
+            raise HTTPException(404, "مقصد یافت نشد")
+        await outbox.record_consent(pool, contact_id, event, body.get("source"))
+        return {"contact_id": contact_id, "consent": event.value}
+
+    return router
+
+
+async def _contact_belongs_to_tenant(pool: Any, tenant_id: str, contact_id: str) -> bool:
+    async with pool.acquire() as conn:
+        return await conn.fetchval(
+            "SELECT 1 FROM customer_messenger_contacts WHERE id=$1 AND tenant_id=$2",
+            contact_id,
+            tenant_id,
+        ) is not None
+
+
+def _default_handle_type(platform: Channel) -> str:
+    return {
+        Channel.BALE_SAFIR: "phone",
+        Channel.RUBIKA: "user_guid",
+        Channel.TELEGRAM_USER: "phone",
+    }.get(platform, "chat_id")

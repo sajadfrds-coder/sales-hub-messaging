@@ -19,6 +19,7 @@ import logging
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from sales_hub_messaging import security
 from sales_hub_messaging.config import Settings
@@ -33,36 +34,58 @@ def _setup_logging(verbose: bool) -> None:
 
 async def _cmd_send_worker(args: argparse.Namespace) -> None:
     import sales_hub_messaging.db as db_mod
-    from sales_hub_messaging.adapters import build_adapters
     from sales_hub_messaging.domain.enums import Channel
     from sales_hub_messaging.sending.worker import SendWorker
+    from sales_hub_messaging.tenancy.adapters import TenantAdapterRegistry
 
     settings = Settings()
     security.init(settings.security.master_key)
-    channels = [Channel(c) for c in (args.channels.split(",") if args.channels else [])] or None
     pool = await db_mod.create_pool(settings.database.url)
-    adapters = build_adapters(settings)
-    if channels is not None:
-        adapters = {ch: a for ch, a in adapters.items() if ch in channels}
-    if not adapters:
-        print("هیچ کانالی با تنظیمات فعلی فعال نیست.", file=sys.stderr)
-        sys.exit(2)
-    worker = SendWorker(pool, adapters, settings)
+    channels = [Channel(c) for c in (args.channels.split(",") if args.channels else [])] or None
     try:
-        await worker.run_forever(list(adapters))
+        if args.multi_tenant:
+            # فاز R&D: هر مستأجر اعتبارنامه‌های خودش را در DB ثبت کرده؛
+            # آداپتورها تنباً و به تفکیک مستأگر ساخته می‌شوند.
+            adapters: Any = TenantAdapterRegistry(pool, settings)
+            await SendWorker(pool, adapters, settings).run_forever(
+                channels or list(Channel)
+            )
+        else:
+            from sales_hub_messaging.adapters import build_adapters
+
+            static = build_adapters(settings)
+            if channels is not None:
+                static = {ch: a for ch, a in static.items() if ch in channels}
+            if not static:
+                print("هیچ کانالی با تنظیمات فعلی فعال نیست.", file=sys.stderr)
+                sys.exit(2)
+            await SendWorker(pool, static, settings).run_forever(list(static))
     finally:
         await pool.close()
 
 
-async def _cmd_crm_sync_worker(_args: argparse.Namespace) -> None:
+async def _cmd_crm_sync_worker(args: argparse.Namespace) -> None:
     import sales_hub_messaging.db as db_mod
     from sales_hub_messaging.crm.payamgostar import PayamgostarCrmGateway
     from sales_hub_messaging.crm_sync.worker import CrmSyncWorker
+    from sales_hub_messaging.tenancy.crm import TenantCrmResolver
 
     settings = Settings()
     pool = await db_mod.create_pool(settings.database.url)
-    gateway = PayamgostarCrmGateway(settings.crm)
-    worker = CrmSyncWorker(pool, gateway, settings)
+    # legacy: gateway سراسری فقط وقتی پیکربندی شده؛ multi-tenant: هر مستأجر
+    # سرور پیام‌گستر خودش را دارد (fallback به gateway سراسری برای system).
+    gateway = (
+        PayamgostarCrmGateway(settings.crm) if settings.crm.wsdl_url else None
+    )
+    resolver = TenantCrmResolver(pool, settings) if args.multi_tenant else None
+    if gateway is None and resolver is None:
+        print(
+            "CRM پیکربندی نشده است (SHM_CRM__WSDL_URL خالی است و --multi-tenant "
+            "هم فعال نیست).",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    worker = CrmSyncWorker(pool, gateway, settings, resolver=resolver)
     try:
         await worker.run_forever()
     finally:
@@ -163,9 +186,21 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("send-worker", help="اجرای worker ارسال")
     p.add_argument("--channels", help="مثال: bale,eitaa,telegram_user (پیش‌فرض: همه)")
+    p.add_argument(
+        "--multi-tenant",
+        action="store_true",
+        help="فاز R&D: آداپتورها از اتصال‌های هر مستأجر در DB ساخته می‌شوند "
+        "(به‌جای تنظیمات سراسری)",
+    )
     p.set_defaults(func=_cmd_send_worker)
 
     p = sub.add_parser("crm-sync-worker", help="اجرای worker همگام‌سازی CRM")
+    p.add_argument(
+        "--multi-tenant",
+        action="store_true",
+        help="فاز R&D: هر مستأجر سرور پیام‌گستر خودش را دارد "
+        "(tenant_crm_configs)؛ fallback به CRM سراسری برای مستأجر system",
+    )
     p.set_defaults(func=_cmd_crm_sync_worker)
 
     p = sub.add_parser("reaper", help="جاروی صف (worker_lost / consent_revoked)")
