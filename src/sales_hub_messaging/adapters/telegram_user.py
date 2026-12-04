@@ -133,6 +133,21 @@ class TelegramUserAdapter(MessagingAdapter):
         except Exception:  # noqa: BLE001 — هر خطایی یعنی نشست ناسالم است
             return False
 
+    async def verify_credentials(self) -> tuple[bool, str]:
+        """تأیید session حساب شخصی — اتصال + is_user_authorized (بدون ارسال پیام)."""
+        try:
+            await self._client.connect()
+        except Exception as exc:  # noqa: BLE001
+            return False, f"اتصال MTProto ناموفق (proxy/شبکه): {exc}"
+        try:
+            if not await self._client.is_user_authorized():
+                return False, "session معتبر نیست؛ رشتهٔ StringSession دوباره ساخته شود"
+        except Exception as exc:  # noqa: BLE001
+            return False, f"بررسی session ناموفق: {exc}"
+        me = await self._client.get_me()
+        who = getattr(me, "username", None) or getattr(me, "first_name", None) or "?"
+        return True, f"session معتبر است (حساب {who})"
+
     # ------------------------------------------------------------ reconcile
     async def find_ref_code(self, to: str, ref_code: str, limit: int = 200) -> bool:
         """بررسی اینکه آیا پیامی حاوی ``ref_code`` در چت مقصد ثبت شده است.

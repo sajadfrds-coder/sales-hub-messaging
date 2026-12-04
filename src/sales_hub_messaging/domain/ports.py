@@ -122,6 +122,18 @@ class MessagingAdapter(ABC):
     async def health_check(self) -> bool:
         """بررسی سلامت اتصال/توکن (مثلاً getMe)."""
 
+    async def verify_credentials(self) -> tuple[bool, str]:
+        """تأیید «اعتبارنامه‌های» کانال برای جریان onboarding مستأجر.
+
+        خروجی: (ok, detail) — detail توضیح فارسی برای نمایش در پنل است.
+        پیاده‌سازی پیش‌فرض به ``health_check`` تکیه می‌کند؛ کانال‌هایی که
+        متد بی‌هزینهٔ بهتری دارند (getMe و…) آن را override می‌کنند. تأیید
+        واقعی نهایی برای کانال‌های بدون getMe (ایتا/روبیکا) با اولین ارسال
+        probe انجام می‌شود.
+        """
+        ok = await self.health_check()
+        return ok, ("اتصال تأیید شد" if ok else "اتصال ناموفق بود")
+
 
 class CrmError(Exception):
     """خطای سرویس SOAP پیام‌گستر — با کلاس transient/permanent."""
