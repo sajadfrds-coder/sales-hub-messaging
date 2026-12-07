@@ -165,7 +165,7 @@ class TenantAdapterRegistry:
         for (tenant_id, platform), adapter in list(self._cache.items()):
             try:
                 await adapter.close()
-            except Exception:  # noqa‬
+            except Exception:  # noqa: BLE001
                 logger.warning(
                     "بستن آداپتور ناموفق tenant=%s platform=%s",
                     _short(tenant_id),
