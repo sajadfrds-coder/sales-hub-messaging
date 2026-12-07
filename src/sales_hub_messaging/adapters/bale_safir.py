@@ -104,6 +104,8 @@ class BaleSafirAdapter(MessagingAdapter, BaseHttpAdapter):
         )
         self._bot_id = settings.bot_id
         self.capabilities = Capabilities(max_document_bytes=settings.max_document_mb * 1024 * 1024)
+        # نرخ ارسال به تفکیک مستأجر (SendWorker._pace این را می‌خواند)
+        self.min_interval_s = settings.min_interval_s
         # کش file_id در حافظهٔ worker: کلید = (مسیر، حجم، mtime) — ارسال مجدد با
         # file_id طبق مستند بله «بدون محدودیت حجم» و روش پیشنهادی خود بله است.
         # LRU با سقف FILE_ID_CACHE_MAX (رفع باگ کش بی‌سقف):
