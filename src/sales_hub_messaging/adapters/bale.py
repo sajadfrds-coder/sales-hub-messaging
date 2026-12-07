@@ -58,6 +58,8 @@ class BaleAdapter(MessagingAdapter, BaseHttpAdapter):
             proxy=settings.proxy,
         )
         self._settings = settings
+        # نرخ ارسال به تفکیک مستأجر (SendWorker._pace این را می‌خواند)
+        self.min_interval_s = settings.min_interval_s
         self._business = settings.business_mode
         self._upload_client: BaseHttpAdapter | None = None
         # کش file_id (حافظهٔ worker) — LRU با سقف FILE_ID_CACHE_MAX:
