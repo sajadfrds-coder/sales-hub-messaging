@@ -5,6 +5,10 @@
 (Idempotency)، Retry فقط برای خطاهای موقت، تفکیک وضعیت **UNKNOWN** در Timeout و
 **همگام‌سازی مستقل CRM** (خطای ثبت سابقه هرگز باعث ارسال مجدد پیام نمی‌شود).
 
+> **فاز R&D — پلتفرم چندمستأجری:** هر کاربر/سازمان می‌تواند اعتبارنامه‌های کانال‌های
+> خودش (بله/سفیر/ایتا/روبیکا/تلگرام) و **سرور پیام‌گستر خودش** را وارد کند و کاملاً
+> متصل شود — self-service کامل با verify زنده. راهنما: **[`docs/ONBOARDING.md`](docs/ONBOARDING.md)**
+
 > زبان پیاده‌سازی: Python 3.11+ · پایگاه داده: PostgreSQL 15+ (سند، بخش ۷.۳)
 
 ---
@@ -28,17 +32,18 @@
 ```
 ┌────────────────────────── Sales Hub (موجود) ──────────────────────────┐
 │  CRM Connector (Identity/BusinessNote)      UI ارسال کارشناس          │
-└───────────┬───────────────────────────────────────────┬──────────────┘
+└───────────┬───────────────────────────────────────────┬─────────────┘
             │ SOAP                                      │ POST /api/v1/send-requests
             ▼                                           ▼ (Idempotency-Key)
-┌─────────────────────── Messaging Gateway (این پکیج) ─────────────────┐
+┌──────────────────── Messaging Gateway (این پکیج) ──────────────────┐
 │  Outbox (PostgreSQL) ── claim با FOR UPDATE SKIP LOCKED ──▶ SendWorker│
-│      │                                                   │ Adapterها:  │
-│      │  پس از نتیجهٔ «پایانی» هر مقصد                     │  Bale       │
-│      ▼                                                   │  Eitaa      │
-│  crm_activity_sync ──▶ CrmSyncWorker ──▶ Payamgostar SOAP │  Rubika     │
-│  (مستقل از ارسال!)    (retry فقط همین صف)                 │  Telegram×2 │
-└───────────────────────────────────────────────────────────┘────────────┘
+│      │                                    TenantAdapterRegistry     │
+│      │ پس از نتیجهٔ «پایانی» هر مقصد      (آداپتور هر مستأجر)         │
+│      ▼                                                             │
+│  crm_activity_sync ──▶ CrmSyncWorker ──▶ TenantCrmResolver ──▶      │
+│  (مستقل از ارسال!)    (retry فقط همین صف)  Payamgostar SOAP         │
+│                                     (سرور پیام‌گستر خودِ هر مستأجر)   │
+└─────────────────────────────────────────────────────────────┘
 ```
 
 سه قانون طلایی پیاده‌سازی‌شده:
@@ -54,17 +59,22 @@
 pip install -e ".[api,crm]"
 pip install -e ".[telegram-user]"     # فقط اگر MTProto فعال است
 
-# ۲) دیتابیس
+# ۲) دیتابیس (001 هسته + 002 چندمستأجری فاز R&D)
 psql "$SHM_DATABASE__URL" -f migrations/001_init.sql
+psql "$SHM_DATABASE__URL" -f migrations/002_multitenancy.sql
 
 # ۳) تنظیمات
-cp .env.example .env   # توکن‌ها و تنظیمات CRM را کامل کنید
+cp .env.example .env   # MASTER_KEY و INTERNAL_TOKEN را کامل کنید
 
-# ۴) سرویس‌ها (systemd/supervisor جدا برای هرکدام)
-python -m sales_hub_messaging api                              # API داخلی :8080
+# ۴) سرویس‌ها — حالت چندمستأجری (فاز R&D)
+python -m sales_hub_messaging api
+python -m sales_hub_messaging send-worker --multi-tenant
+python -m sales_hub_messaging crm-sync-worker --multi-tenant
+python -m sales_hub_messaging reaper
+
+#    (یا حالت legacy تک‌کاربره: بدون --multi-tenant و با توکن‌های .env)
 python -m sales_hub_messaging send-worker --channels bale,eitaa,rubika
-python -m sales_hub_messaging crm-sync-worker                  # worker مستقل CRM
-python -m sales_hub_messaging reaper                           # جاروی صف (30s)
+python -m sales_hub_messaging crm-sync-worker
 ```
 
 تست سریع یک کانال (ابزار گام‌های POC):
@@ -113,11 +123,17 @@ src/sales_hub_messaging/
 │   └── http_base.py       نقشهٔ خطا: 429/5xx/timeout → transient/unknown
 ├── sending/
 │   ├── outbox.py          صف + idempotency + claim + finalize + ساخت CRM sync
-│   ├── worker.py          ارسال، pacing، backoff، تفکیک UNKNOWN
+│   ├── worker.py          ارسال، pacing per (مستأجر, کانال)، backoff، تفکیک UNKNOWN
 │   └── reaper.py          worker_lost → UNKNOWN، consent_revoked → CANCELLED
-├── crm/payamgostar.py     SaveBusinessNote (SOAP/zeep) + dedup با marker
-├── crm_sync/worker.py     worker مستقل همگام‌سازی CRM
-└── api/app.py             FastAPI داخلی (/api/v1)
+├── crm/payamgostar.py     SaveBusinessNote (SOAP/zeep) + dedup + verify_connection
+├── crm_sync/worker.py     worker مستقل همگام‌سازی CRM (per-tenant gateway)
+├── tenancy/               ⭐ فاز R&D: چندمستأجری
+│   ├── store.py           مستأجران/کلیدهای API/اتصال‌ها/CRM رمزنگاری‌شده
+│   ├── adapters.py        TenantAdapterRegistry — آداپتور اختصاصی هر مستأجر
+│   └── crm.py             TenantCrmResolver — گیت‌وی SOAP هر مستأجر
+└── api/
+    ├── app.py             FastAPI داخلی (/api/v1)
+    └── onboarding.py      ⭐ self-service مستأجران (/tenants, /me/*)
 ```
 
 ## ۷) مراجع رسمی
@@ -130,5 +146,6 @@ src/sales_hub_messaging/
 
 چک‌لیست عملی POC: **[`docs/CHANNELS-POC-CHECKLIST.md`](docs/CHANNELS-POC-CHECKLIST.md)**
 تحلیل کامل ریسک/معماری: **[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)**
+راهنمای Onboarding خودخدمت مستأجران (فاز R&D): **[`docs/ONBOARDING.md`](docs/ONBOARDING.md)**
 بررسی صفر تا صد مستندات بله (سه لاین Bot/Business/سفیر + جدول کامل تفاوت‌ها):
 **[`docs/bale-api-review.md`](docs/bale-api-review.md)**
