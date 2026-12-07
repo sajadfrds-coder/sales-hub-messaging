@@ -44,6 +44,7 @@ class RubikaAdapter(MessagingAdapter, BaseHttpAdapter):
             raise ValueError("SHM_RUBIKA__TOKEN تنظیم نشده است")
         super().__init__(base_url=f"{settings.base_url}/{settings.token}", proxy=settings.proxy)
         self.capabilities = Capabilities(max_document_bytes=settings.max_document_mb * 1024 * 1024)
+        self.min_interval_s = settings.min_interval_s
 
     async def send_text(
         self, to: str, text: str, *, idempotency_key: str | None = None
