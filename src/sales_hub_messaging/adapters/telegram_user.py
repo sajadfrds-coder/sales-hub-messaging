@@ -57,6 +57,7 @@ class TelegramUserAdapter(MessagingAdapter):
             raise ValueError("SHM_TELEGRAM_USER__API_ID/API_HASH تنظیم نشده است")
         self.settings = settings
         self.capabilities = Capabilities(max_document_bytes=settings.max_document_mb * 1024 * 1024)
+        self.min_interval_s = settings.min_interval_s
         self._client = TelegramClient(
             StringSession(settings.session_string or None),
             settings.api_id,
