@@ -102,7 +102,12 @@ async def register_contact(
 async def record_consent(
     pool: asyncpg.Pool, contact_id: str, event: ConsentEventType, source: str | None = None
 ) -> None:
-    """ثبت رخداد رضایت/لغو (append-only) و به‌روزرسانی وضعیت جاری."""
+    """ثبت رخداد رضایت/لغو (append-only) و به‌روزرسانی وضعیت جاری.
+
+    رخداد STARTED علاوه بر رضایت، ``started_at`` را هم ثبت می‌کند تا worker
+    از این به بعد «لینک استارت ربات» را به پیام‌های این مخاطب الصاق نکند
+    (رفع مشکل کلد-استارت).
+    """
     async with pool.acquire() as conn, conn.transaction():
         await conn.execute(
             """
@@ -123,7 +128,9 @@ async def record_consent(
         else:
             await conn.execute(
                 "UPDATE customer_messenger_contacts "
-                "SET consent_status='GRANTED', updated_at=now() WHERE id=$1",
+                "SET consent_status='GRANTED', updated_at=now()"
+                + (", started_at=now()" if event is ConsentEventType.STARTED else "")
+                + " WHERE id=$1",
                 contact_id,
             )
 
@@ -198,9 +205,7 @@ async def create_send_request(
             if contact["platform"] != target.platform.value:
                 raise InvalidTargetError(target.contact_id, "پلتفرم مقصد هم‌خوان نیست.")
             if contact["status"] != "VERIFIED":
-                raise InvalidTargetError(
-                    target.contact_id, "مقصد هنوز verify نشده است."
-                )
+                raise InvalidTargetError(target.contact_id, "مقصد هنوز verify نشده است.")
             if contact["consent_status"] != "GRANTED":
                 raise InvalidTargetError(
                     target.contact_id, "رضایت ارتباطی معتبر نیست (Start/اجازه)."
@@ -328,7 +333,8 @@ async def claim_due_items(
                 RETURNING sti.id, sti.request_id, sti.target_id, sti.platform,
                           sti.kind, sti.caption, sti.file_name, sti.storage_key,
                           sti.size_bytes, sti.ref_code, sti.attempt_count,
-                          sti.tenant_id, c.handle_encrypted
+                          sti.tenant_id, c.handle_encrypted,
+                          c.started_at AS contact_started_at
                 """,
                 platforms,
                 worker_id,

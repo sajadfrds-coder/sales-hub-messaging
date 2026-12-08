@@ -38,7 +38,9 @@ from sales_hub_messaging.domain.ports import (
     UnknownSendError,
 )
 from sales_hub_messaging.sending import outbox
+from sales_hub_messaging.sending.start_link import append_start_link, needs_start_link
 from sales_hub_messaging.tenancy.adapters import TenantAdapterRegistry
+from sales_hub_messaging.tenancy.store import get_bot_username
 
 logger = logging.getLogger(__name__)
 
@@ -108,6 +110,8 @@ class SendWorker:
         self._worker_id = f"send-{id(self):x}"
         self._channel_locks: dict[tuple[str, Channel], asyncio.Lock] = {}
         self._last_send: dict[tuple[str, Channel], float] = {}
+        # کش نام کاربری ربات (tenant, channel) → bot_username — برای لینک استارت
+        self._bot_usernames: dict[tuple[str, Channel], str | None] = {}
         self._stopping = asyncio.Event()
 
     # ------------------------------------------------------------------ control
@@ -170,21 +174,32 @@ class SendWorker:
         try:
             await self._pace(tenant_id, channel, adapter)
             handle = security.decrypt(item["handle_encrypted"])
+            caption = item["caption"] or ""
+            # حل مشکل کلد-استارت (FR-040): اگر گیرنده هنوز ربات را استارت نکرده
+            # و برای این کانال نام ربات تنظیم شده، لینک استارت به پیام الصاق
+            # می‌شود (idempotent؛ در retry دوباره الصاق نمی‌شود).
+            if needs_start_link(item):
+                bot_username = await self._bot_username(tenant_id, channel)
+                if bot_username:
+                    caption = append_start_link(caption, channel, bot_username, item["ref_code"])
             # شناسهٔ پایدار آیتم صف → کانال‌هایی که idempotency سمت سرور
             # دارند (سفیر بله: request_id) از آن برای replay ایمن استفاده می‌کنند.
             idem = str(item["id"])
             if item["kind"] == "document":
                 file_path = Path(self._settings.storage.root) / item["storage_key"]
                 result = await adapter.send_document(
-                    handle, file_path, item["caption"] or "", idempotency_key=idem
+                    handle, file_path, caption, idempotency_key=idem
                 )
             else:
-                result = await adapter.send_text(
-                    handle, item["caption"] or "", idempotency_key=idem
-                )
+                result = await adapter.send_text(handle, caption, idempotency_key=idem)
         except PermanentSendError as exc:
             await self._record(
-                item, started, t0, "FAILED", exc, result=None,
+                item,
+                started,
+                t0,
+                "FAILED",
+                exc,
+                result=None,
             )
         except TransientSendError as exc:
             await self._on_transient(item, started, t0, exc)
@@ -193,12 +208,17 @@ class SendWorker:
             await self._record(item, started, t0, "UNKNOWN", exc, result=None)
             logger.error(
                 "UNKNOWN send ref=%s code=%s — نیازمند reconcile انسانی",
-                item["ref_code"], exc.code,
+                item["ref_code"],
+                exc.code,
             )
         except Exception as exc:
             await self._record(
-                item, started, t0, "UNKNOWN",
-                UnknownSendError("unexpected_error", repr(exc)), result=None,
+                item,
+                started,
+                t0,
+                "UNKNOWN",
+                UnknownSendError("unexpected_error", repr(exc)),
+                result=None,
             )
             logger.exception("پردازش غیرمنتظره ref=%s", item["ref_code"])
         else:
@@ -217,9 +237,7 @@ class SendWorker:
         max_attempts = self._settings.worker.max_attempts
         if attempt_no >= max_attempts:
             await self._record(item, started, t0, "FAILED", exc, result=None)
-            logger.error(
-                "تلاش‌ها تمام شد ref=%s code=%s", item["ref_code"], exc.code
-            )
+            logger.error("تلاش‌ها تمام شد ref=%s code=%s", item["ref_code"], exc.code)
             return
         await outbox.record_attempt(
             self._pool,
@@ -244,7 +262,11 @@ class SendWorker:
         )
         logger.warning(
             "retry scheduled ref=%s attempt=%s/%s delay=%.1fs code=%s",
-            item["ref_code"], attempt_no, max_attempts, delay, exc.code,
+            item["ref_code"],
+            attempt_no,
+            max_attempts,
+            delay,
+            exc.code,
         )
 
     async def _record(
@@ -289,9 +311,7 @@ class SendWorker:
             delay = max(delay, float(retry_after_s) + 1)
         return delay
 
-    async def _pace(
-        self, tenant_id: str, channel: Channel, adapter: MessagingAdapter
-    ) -> None:
+    async def _pace(self, tenant_id: str, channel: Channel, adapter: MessagingAdapter) -> None:
         """کنترل نرخ: قفل (مستأجر، کانال) + حداقل فاصله بین دو ارسال.
 
         کلید نرخ به تفکیک مستأجر است: نرخ ارسال یک مستأجر هرگز سهمیه/نرخ
@@ -322,6 +342,39 @@ class SendWorker:
             Channel.TELEGRAM_USER: s.telegram_user.min_interval_s,
         }
         return max(float(mapping.get(channel, 1.0)), 0.05)
+
+    async def _bot_username(self, tenant_id: str, channel: Channel) -> str | None:
+        """نام ربات برای لینک استارت — چندمستأجری از DB، ایستا از Settings.
+
+        نتیجهٔ «تنظیم نشده» (None) هم کش می‌شود تا هر آیتم یک SELECT نزند.
+        """
+        key = (tenant_id, channel)
+        if key in self._bot_usernames:
+            return self._bot_usernames[key]
+        username: str | None = None
+        if self._provider._registry is not None:
+            try:
+                username = await get_bot_username(self._pool, tenant_id, channel)
+            except Exception:  # نبود ستون/خطای DB نباید ارسال را متوقف کند
+                logger.warning("خواندن bot_username ناموفق بود", exc_info=True)
+        else:
+            username = self._static_bot_username(channel)
+        self._bot_usernames[key] = username
+        return username
+
+    def _static_bot_username(self, channel: Channel) -> str | None:
+        """نام ربات از تنظیمات سراسری (استقرار تک‌کاربره)."""
+        s = self._settings
+        mapping = {
+            Channel.BALE: s.bale.bot_username,
+            Channel.BALE_SAFIR: s.bale_safir.bot_username,
+            Channel.EITAA: s.eitaa.bot_username,
+            Channel.RUBIKA: s.rubika.bot_username,
+            Channel.TELEGRAM_BOT: s.telegram_bot.bot_username,
+            Channel.TELEGRAM_USER: s.telegram_bot.bot_username,
+        }
+        value = (mapping.get(channel) or "").strip()
+        return value or None
 
 
 def _safe_raw(result: Any) -> dict[str, Any] | None:
