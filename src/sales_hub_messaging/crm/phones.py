@@ -53,8 +53,12 @@ def normalize_iran_mobile(raw: str | int | None) -> str | None:
 def normalize_any_phone(raw: str | int | None) -> str | None:
     """نرمال‌سازی «هر» شمارهٔ تماس ایران به فرمت بین‌المللی بدون +.
 
-    موبایل → 989XXXXXXXXX؛ ثابت شهرکذا (02188887777 → 982188887777).
+    موبایل → 989XXXXXXXXX؛ ثابت (02188887777 → 982188887777).
     نامعتبر/ناقص → None. برای صف phones_json استفاده می‌شود.
+
+    رفع باگ: پیش‌تر حلقهٔ حذف پیشوند، «0» ابتدایی ثابت‌ها را حذف می‌کرد و
+    سپس شرط ``startswith("0")`` شمارهٔ باقی‌مانده (2188887777) را رد می‌کرد؛
+    یعنی همهٔ ثابت‌های شهری به‌اشتباه None می‌شدند.
     """
     if raw is None:
         return None
@@ -65,16 +69,14 @@ def normalize_any_phone(raw: str | int | None) -> str | None:
         if digits.startswith(prefix) and len(digits) > len(prefix):
             digits = digits[len(prefix) :]
             break
-    if not 10 <= len(digits) <= 11 or not digits.startswith("0") or not digits[1:2].isdigit():
-        # 02188887777 (11 رقم با 0) یا 9121234567 (10 رقم بدون 0)
-        if len(digits) == 10 and digits.startswith("9"):
-            return f"98{digits}"
-        if len(digits) == 11 and digits.startswith("0"):
-            return f"98{digits[1:]}"
-        return None
-    if digits.startswith("0"):
-        digits = digits[1:]
-    return f"98{digits}"
+    # پس از حذف پیشوند بین‌المللی، NSN ایران دقیقاً ۱۰ رقم است:
+    #   موبایل 9XXXXXXXXX | ثابت = کد شهر (بدون 0) + شماره (مثل 2188887777)
+    if len(digits) == 10 and digits[0] != "0":
+        return f"98{digits}"
+    # ۱۱ رقم با 0 ابتدایی (02188887777) → NSN با صفر اضافه
+    if len(digits) == 11 and digits.startswith("0"):
+        return f"98{digits[1:]}"
+    return None
 
 
 def pick_mobile_phone(
@@ -98,7 +100,8 @@ def pick_mobile_phone(
         phone_type = str(contact.get("PhoneType") or "")
         is_default = bool(contact.get("Default"))
         entry = {
-            "phone": normalized or full or "",
+            # نرمال‌سازی «هر» شماره (موبایل و ثابت)؛ fallback به متن خام
+            "phone": normalize_any_phone(full) or full or "",
             "type": phone_type,
             "default": is_default,
             "valid_mobile": normalized is not None,

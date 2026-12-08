@@ -7,8 +7,13 @@
     ۲) مستأجر اعتبارنامه‌های کانال‌های خودش را وارد می‌کند (X-API-Key):
          PUT  /api/v1/me/connections   →  ذخیرهٔ رمزنگاری‌شده + verify زنده
     ۳) مستأگر سرور پیام‌گستر خودش را وارد می‌کند (X-API-Key):
-         PUT  /api/v1/me/crm-config    →  ذخیرهٔ رمزنگاری‌شده + verify (WSDL)
-    ۴) مستأجر مشتریان/مقصدها و درخواست‌های ارسال خودش را ثبت می‌کند؛
+         PUT  /api/v1/me/crm-config    →  ذخیرهٔ رمزنگاری‌شده + verify واقعی
+                                          (REST-first؛ SOAP پشتیبان)
+    ۴) مستأگر مخاطبین پیام‌گستر خودش را سینک می‌کند (X-API-Key):
+         POST /api/v1/me/crm/contacts/sync      → اشخاص + شماره‌ها → crm_contacts
+         GET  /api/v1/me/crm/contacts            → فهرست/جست‌وجو
+         POST /api/v1/me/crm/contacts/register   → آمادهٔ ارسال (کانال‌های شماره‌محور)
+    ۵) مستأجر مشتریان/مقصدها و درخواست‌های ارسال خودش را ثبت می‌کند؛
        سابقه در «CRM همان مستأجر» ثبت می‌شود.
 
 امنیت:
@@ -26,10 +31,13 @@ from fastapi import APIRouter, Depends, Header, HTTPException, status
 
 from sales_hub_messaging.config import CrmSettings, Settings
 from sales_hub_messaging.crm.payamgostar import PayamgostarCrmGateway
+from sales_hub_messaging.crm_sync.contacts import ContactSyncService
 from sales_hub_messaging.domain.enums import Channel
+from sales_hub_messaging.domain.ports import CrmError
 from sales_hub_messaging.sending import outbox
 from sales_hub_messaging.tenancy import store
 from sales_hub_messaging.tenancy.adapters import build_adapter
+from sales_hub_messaging.tenancy.crm import TenantCrmResolver
 from sales_hub_messaging.tenancy.store import Tenant
 
 logger = logging.getLogger(__name__)
@@ -188,33 +196,64 @@ def build_onboarding_router(
 
     @router.put(
         "/me/crm-config",
-        summary="ثبت/به‌روزرسانی سرور پیام‌گستر خودم + verify (WSDL)",
+        summary="ثبت/به‌روزرسانی سرور پیام‌گستر خودم + verify واقعی (REST-first؛ SOAP پشتیبان)",
     )
     async def upsert_crm(
         body: dict[str, Any], tenant: Tenant = Depends(require_tenant)
     ) -> dict[str, Any]:
+        base_url = str(body.get("base_url") or "").strip().rstrip("/")
         wsdl_url = str(body.get("wsdl_url") or "").strip()
         username = str(body.get("username") or "").strip()
         password = str(body.get("password") or "")
-        if not (wsdl_url and username and password):
-            raise HTTPException(422, "wsdl_url و username و password الزامی‌اند")
+        api_mode = str(body.get("api_mode") or "auto").strip() or "auto"
+        if not (base_url or wsdl_url):
+            raise HTTPException(
+                422,
+                "base_url (REST — پیشنهادی، مثال https://crm.mycompany.ir) یا "
+                "wsdl_url (SOAP — legacy) الزامی است.",
+            )
+        if not (username and password):
+            raise HTTPException(
+                422, "username و password الزامی‌اند (همان حساب ورود به CRM)"
+            )
+        if api_mode not in ("auto", "rest", "soap"):
+            raise HTTPException(422, "api_mode باید auto | rest | soap باشد")
+        crm_object_type_code = str(body.get("crm_object_type_code") or "")
+        verify_ssl = bool(body.get("verify_ssl", True))
+        note_endpoint = str(body.get("note_endpoint") or "").strip()
+        person_type_key = str(body.get("person_type_key") or "").strip() or "person"
         await store.upsert_crm_config(
             pool,
             tenant.id,
+            base_url=base_url,
             wsdl_url=wsdl_url,
             username=username,
             password=password,
-            crm_object_type_code=str(body.get("crm_object_type_code") or ""),
+            crm_object_type_code=crm_object_type_code,
+            api_mode=api_mode,
+            verify_ssl=verify_ssl,
+            note_endpoint=note_endpoint,
+            person_type_key=person_type_key,
         )
-        ok, detail = await PayamgostarCrmGateway(
+        gateway = PayamgostarCrmGateway(
             CrmSettings(
+                base_url=base_url,
                 wsdl_url=wsdl_url,
                 username=username,
                 password=password,
-                crm_object_type_code=str(body.get("crm_object_type_code") or ""),
+                crm_object_type_code=crm_object_type_code,
+                api_mode=api_mode,
+                verify_ssl=verify_ssl,
+                note_endpoint=note_endpoint,
+                person_type_key=person_type_key,
                 timeout_s=settings.crm.timeout_s,
             )
-        ).verify_connection()
+        )
+        try:
+            # verify واقعی: auth + فراخوانی زنده + شمارش اشخاص (REST) یا WSDL (SOAP)
+            ok, detail = await gateway.verify_connection()
+        finally:
+            await gateway.close()
         await store.mark_crm_verified(pool, tenant.id, ok=ok, detail=detail)
         return {"verified": ok, "detail": detail}
 
@@ -224,6 +263,92 @@ def build_onboarding_router(
         if view is None:
             raise HTTPException(404, "پیکربندی CRM هنوز ثبت نشده است")
         return view
+
+    # ----------------------------------- مستأجر: سینک مخاطبین پیام‌گستر
+
+    @router.post(
+        "/me/crm/contacts/sync",
+        summary="سینک اشخاص پیام‌گستر من (خواندن شماره‌ها/مخاطبین → crm_contacts)",
+    )
+    async def sync_my_crm_contacts(
+        body: dict[str, Any] | None = None, tenant: Tenant = Depends(require_tenant)
+    ) -> dict[str, Any]:
+        body = body or {}
+        try:
+            max_contacts = max(1, min(int(body.get("max_contacts", 2000)), 50_000))
+            page_size = max(1, min(int(body.get("page_size", 50)), 200))
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(422, "max_contacts/page_size باید عدد باشد") from exc
+        service = ContactSyncService(pool, TenantCrmResolver(pool, settings))
+        try:
+            result = await service.sync(
+                tenant.id, max_contacts=max_contacts, page_size=page_size
+            )
+        except CrmError as exc:
+            # خطای موقتِ سرور پیام‌گستر → 502؛ خطای پیکربندی/اعتبار → 400
+            code = 502 if exc.transient else 400
+            raise HTTPException(code, f"سینک مخاطبین پیام‌گستر ناموفق: {exc}") from exc
+        return result
+
+    @router.get("/me/crm/contacts", summary="فهرست/جست‌وجوی مخاطبین سینک‌شدهٔ من")
+    async def list_my_crm_contacts(
+        q: str = "",
+        limit: int = 50,
+        offset: int = 0,
+        tenant: Tenant = Depends(require_tenant),
+    ) -> dict[str, Any]:
+        return await store.list_crm_contacts(
+            pool, tenant.id, q=q, limit=limit, offset=offset
+        )
+
+    @router.get(
+        "/me/crm/contacts/{contact_id}", summary="جزئیات یک مخاطب سینک‌شدهٔ من"
+    )
+    async def get_my_crm_contact(
+        contact_id: str, tenant: Tenant = Depends(require_tenant)
+    ) -> dict[str, Any]:
+        view = await store.get_crm_contact(pool, tenant.id, contact_id)
+        if view is None:
+            raise HTTPException(404, "مخاطب یافت نشد")
+        return view
+
+    @router.post(
+        "/me/crm/contacts/register",
+        summary=(
+            "ثبت مخاطبین سینک‌شده به‌عنوان مقصد ارسال "
+            "(فقط کانال‌های شماره‌محور: سفیر بله، تلگرام MTProto)"
+        ),
+    )
+    async def register_my_crm_contacts(
+        body: dict[str, Any], tenant: Tenant = Depends(require_tenant)
+    ) -> dict[str, Any]:
+        try:
+            platforms = [Channel(p) for p in body.get("platforms", [])]
+        except ValueError as exc:
+            raise HTTPException(422, f"platform نامعتبر: {exc}") from exc
+        if not platforms:
+            raise HTTPException(422, "platforms (آرایه) الزامی است")
+        auto_consent = bool(body.get("auto_consent", False))
+        try:
+            limit = max(1, min(int(body.get("limit", 500)), 5000))
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(422, "limit باید عدد باشد") from exc
+        service = ContactSyncService(pool, TenantCrmResolver(pool, settings))
+        try:
+            registered = await service.register_for_sending(
+                tenant.id, platforms, auto_consent=auto_consent, limit=limit
+            )
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return {
+            "registered": registered,
+            "auto_consent": auto_consent,
+            "note": (
+                "ثبت مخاطب «اجازهٔ ارسال» نیست؛ برای ارسال، رضایت (consent) لازم است."
+                if not auto_consent
+                else "رضایت GRANTED برای این مخاطبین خودکار ثبت شد (تصمیم مستأجر)."
+            ),
+        }
 
     # ------------------------------------- مستأجر: مشتریان و رضایت (scoped)
 

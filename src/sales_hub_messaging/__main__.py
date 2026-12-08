@@ -74,14 +74,17 @@ async def _cmd_crm_sync_worker(args: argparse.Namespace) -> None:
     pool = await db_mod.create_pool(settings.database.url)
     # legacy: gateway سراسری فقط وقتی پیکربندی شده؛ multi-tenant: هر مستأجر
     # سرور پیام‌گستر خودش را دارد (fallback به gateway سراسری برای system).
+    # ⚠️ REST-first: base_url هم به‌تنهایی کافی است (نه فقط wsdl_url).
     gateway = (
-        PayamgostarCrmGateway(settings.crm) if settings.crm.wsdl_url else None
+        PayamgostarCrmGateway(settings.crm)
+        if (settings.crm.base_url or settings.crm.wsdl_url)
+        else None
     )
     resolver = TenantCrmResolver(pool, settings) if args.multi_tenant else None
     if gateway is None and resolver is None:
         print(
-            "CRM پیکربندی نشده است (SHM_CRM__WSDL_URL خالی است و --multi-tenant "
-            "هم فعال نیست).",
+            "CRM پیکربندی نشده است (SHM_CRM__BASE_URL برای REST یا SHM_CRM__WSDL_URL "
+            "برای SOAP خالی است و --multi-tenant هم فعال نیست).",
             file=sys.stderr,
         )
         sys.exit(2)

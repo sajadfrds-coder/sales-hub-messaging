@@ -10,9 +10,10 @@
 ## گام ۰) راه‌اندازی پلتفرم (یک‌بار — اپراتور)
 
 ```bash
-# ۱) migrationها (001 هسته + 002 چندمستأجری)
+# ۱) migrationها (001 هسته + 002 چندمستأجری + 003 REST/سینک/استارت‌لینک)
 psql "$SHM_DATABASE__URL" -f migrations/001_init.sql
 psql "$SHM_DATABASE__URL" -f migrations/002_multitenancy.sql
+psql "$SHM_DATABASE__URL" -f migrations/003_crm_rest_contacts_start_links.sql
 
 # ۲) MASTER_KEY (رمزنگاری Fernet اعتبارنامه‌ها — الزامی در تولید)
 python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
@@ -92,6 +93,43 @@ curl -X DELETE $API/api/v1/me/connections/eitaa -H "X-API-Key: $TENANT_KEY"
 
 ## گام ۳) ثبت سرور پیام‌گستر خودِ مستأجر
 
+### مسیر پیشنهادی: REST (ساده — فقط نشانی + حساب ورود CRM)
+
+```bash
+curl -X PUT $API/api/v1/me/crm-config \
+  -H "X-API-Key: $TENANT_KEY" -H "Content-Type: application/json" \
+  -d '{"base_url": "https://crm.shirkooh.ir",
+       "username": "svc_saleshub", "password": "***",
+       "crm_object_type_code": "BusinessNote"}'
+```
+
+پاسخ (verify واقعی = احراز هویت + فراخوانی زندهٔ GET /api + شمارش اشخاص):
+
+```json
+{"verified": true,
+ "detail": "اتصال پیام‌گستر تأیید شد (REST، /api/v1/auth) — تعداد اشخاص قابل سینک: 1250"}
+```
+
+فیلدهای اختیاری:
+
+| فیلد | پیش‌فرض | توضیح |
+|---|---|---|
+| `api_mode` | `auto` | `auto` (اول REST، در صورت نبود SOAP) \| `rest` \| `soap` |
+| `verify_ssl` | `true` | سرورهای on-premise با گواهی self-signed → `false` |
+| `note_endpoint` | تشخیص خودکار | مسیر REST ثبت یادداشت اگر غیر از موارد متداول است |
+| `person_type_key` | `person` | مقدار TypeKey سرویس person/find |
+
+پیام‌های خطای رایج (فارسی و دقیق):
+
+| خطا | معنی |
+|---|---|
+| `نام کاربری یا رمز عبور پیام‌گستر نادرست است (401)` | اعتبار حساب |
+| `حساب پیام‌گستر موقتاً قفل شده است (403)` | تلاش زیاد؛ چند دقیقه صبر |
+| `مسیر … وجود ندارد (404)` | نسخهٔ قدیمی؛ در حالت auto به SOAP سوئیچ می‌شود |
+| `اتصال برقرار نشد … گزینهٔ verify_ssl=false` | نشانی/DNS/گواهی سرور |
+
+### مسیر پشتیبان: SOAP (legacy — نسخه‌های قدیمی)
+
 ```bash
 curl -X PUT $API/api/v1/me/crm-config \
   -H "X-API-Key: $TENANT_KEY" -H "Content-Type: application/json" \
@@ -110,6 +148,42 @@ curl -X PUT $API/api/v1/me/crm-config \
 > احراز هویت با پیام روشن به `NEEDS_REVIEW` می‌رود (بدون retry بی‌پایان).
 > ⚠️ حتی اگر CRM مستأجر ثبت نشده باشد، **ارسال پیام به‌درستی انجام
 > می‌شود**؛ فقط ثبت سابقه تا پیکربندی CRM در `NEEDS_REVIEW` منتظر می‌ماند.
+
+## گام ۳.۵) سینک مخاطبین پیام‌گستر (خواندن شماره‌ها/مخاطبین)
+
+```bash
+# ۱) سینک اشخاص (خواندن idempotent — هر چند وقت یک‌بار قابل تکرار)
+curl -X POST $API/api/v1/me/crm/contacts/sync \
+  -H "X-API-Key: $TENANT_KEY" -H "Content-Type: application/json" \
+  -d '{"max_contacts": 2000, "page_size": 50}'
+
+# پاسخ:
+# {"run_id": "...", "contacts_upserted": 1250, "pages_fetched": 25, "max_contacts": 2000}
+
+# ۲) جست‌وجو/فهرست مخاطبین سینک‌شده (نام، شماره، کد مشتری)
+curl "$API/api/v1/me/crm/contacts?q=احمدی&limit=50" -H "X-API-Key: $TENANT_KEY"
+
+# ۳) جزئیات یک مخاطب (همهٔ شماره‌ها + موبایل نرمال‌شده 989…)
+curl $API/api/v1/me/crm/contacts/$CONTACT_ID -H "X-API-Key: $TENANT_KEY"
+
+# ۴) ثبت مخاطبین دارای موبایل به‌عنوان مقصد ارسال در کانال‌های شماره‌محور
+curl -X POST $API/api/v1/me/crm/contacts/register \
+  -H "X-API-Key: $TENANT_KEY" -H "Content-Type: application/json" \
+  -d '{"platforms": ["bale_safir"], "auto_consent": false, "limit": 500}'
+```
+
+نکته‌ها:
+
+* موبایل‌ها به فرمت `989XXXXXXXXX` نرمال می‌شوند (همان فرمت سفیر بله).
+* ⚠️ سیاست رضایت: `auto_consent=false` (پیش‌فرض) یعنی ثبت مخاطب «اجازهٔ
+  ارسال» نیست؛ برای هر مخاطب رضایت جدا لازم است. `auto_consent=true`
+  فقط تصمیم آگاهانهٔ خود مستأجر است و در پاسخ گزارش می‌شود.
+* ثبت خودکار فقط برای کانال‌های شماره‌محور (`bale_safir`، `telegram_user`)
+  معنا دارد — بات‌ها chat_id می‌خواهند که از CRM نمی‌آید؛ برای آن‌ها لینک
+  استارت ربات در اولین پیام الصاق می‌شود (حل کلد-استارت).
+* برای مخاطبانی که ربات را استارت کرده‌اند، رخداد `started` را ثبت کنید تا
+  لینک استارت دیگر به پیام‌هایشان الصاق نشود:
+  `POST /api/v1/me/contacts/{id}/consent -d '{"action": "started"}'`
 
 ## گام ۴) مشتریان و رضایت
 
@@ -158,6 +232,9 @@ curl -X POST $API/api/v1/send-requests \
 | PUT/GET | `/api/v1/me/connections` | مستأجر |
 | DELETE | `/api/v1/me/connections/{platform}` | مستأجر |
 | PUT/GET | `/api/v1/me/crm-config` | مستأجر |
+| POST | `/api/v1/me/crm/contacts/sync` | مستأجر |
+| GET | `/api/v1/me/crm/contacts` (+ `/{id}`) | مستأجر |
+| POST | `/api/v1/me/crm/contacts/register` | مستأجر |
 | POST | `/api/v1/me/contacts` (+ `/{id}/consent`) | مستأجر |
 | POST | `/api/v1/send-requests` | مدیر **یا** مستأجر |
 | GET | `/api/v1/send-requests/{id}` | مدیر |
