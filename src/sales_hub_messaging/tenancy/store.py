@@ -48,8 +48,9 @@ def hash_api_key(key: str) -> str:
 
 
 def _slugify(value: str) -> str:
-    slug = "".join(c if c.isascii() and (c.isalnum() or c == "-") else "-"
-                   for c in value.strip().lower())
+    slug = "".join(
+        c if c.isascii() and (c.isalnum() or c == "-") else "-" for c in value.strip().lower()
+    )
     return slug.strip("-") or f"tenant-{secrets.token_hex(3)}"
 
 
@@ -96,9 +97,7 @@ async def create_tenant(
     return Tenant(str(row["id"]), row["slug"], row["display_name"], row["status"]), key
 
 
-async def issue_api_key(
-    pool: asyncpg.Pool, tenant_id: str, *, label: str = "manual"
-) -> str:
+async def issue_api_key(pool: asyncpg.Pool, tenant_id: str, *, label: str = "manual") -> str:
     """صدور کلید جدید برای مستأجر (کلیدهای قبلی همچنان معتبرند تا revoke شوند)."""
     key = new_api_key()
     async with pool.acquire() as conn:
@@ -180,21 +179,25 @@ async def upsert_connection(
     هر مستأجر حداکثر یک اتصال فعال در هر پلتفرم دارد (ایندکس unique جزئی)؛
     ثبت مجدد همان (tenant, platform) همان ردیف را بازنویسی می‌کند و وضعیت
     به CONFIGURED برمی‌گردد تا verify زنده دوباره انجام شود.
+
+    ``bot_username`` از config جدا می‌شود و در ستون مخصوص (غیررمزی — مقدار
+    عمومی) ذخیره می‌شود تا برای ساخت لینک استارت ربات خوانده شود.
     """
     if platform.value not in _PLATFORMS:
         raise ValueError(f"پلتفرم {platform} پشتیبانی نمی‌شود.")
     display_name = display_name or platform.value
+    config = dict(config)
+    bot_username = str(config.pop("bot_username", "") or "").strip().lstrip("@")
     # primary token برای lookup/hash؛ بقیهٔ پیکربندی در config_encrypted کامل است.
-    token = (config.get("token") or config.get("access_key")
-             or config.get("session_string") or "")
+    token = config.get("token") or config.get("access_key") or config.get("session_string") or ""
     encrypted_config = security.encrypt(json.dumps(config, ensure_ascii=False))
     async with pool.acquire() as conn:
         row = await conn.fetchrow(
             """
             INSERT INTO messenger_connections
                 (tenant_id, platform, display_name, mode, token_encrypted,
-                 token_hash, config_encrypted, status)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, 'CONFIGURED')
+                 token_hash, config_encrypted, bot_username, status)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'CONFIGURED')
             ON CONFLICT (tenant_id, platform) WHERE status <> 'DISABLED'
             DO UPDATE SET
                 display_name = EXCLUDED.display_name,
@@ -202,6 +205,7 @@ async def upsert_connection(
                 token_encrypted = EXCLUDED.token_encrypted,
                 token_hash = EXCLUDED.token_hash,
                 config_encrypted = EXCLUDED.config_encrypted,
+                bot_username = EXCLUDED.bot_username,
                 status = 'CONFIGURED',
                 verified_at = NULL,
                 last_error = NULL,
@@ -215,14 +219,15 @@ async def upsert_connection(
             security.encrypt(token),
             security.lookup_hash(token),
             encrypted_config,
+            bot_username,
         )
         if row is None:  # اتصال DISABLED قبلی → ردیف تازه
             row = await conn.fetchrow(
                 """
                 INSERT INTO messenger_connections
                     (tenant_id, platform, display_name, mode, token_encrypted,
-                     token_hash, config_encrypted, status)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, 'CONFIGURED')
+                     token_hash, config_encrypted, bot_username, status)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'CONFIGURED')
                 RETURNING id
                 """,
                 tenant_id,
@@ -232,6 +237,7 @@ async def upsert_connection(
                 security.encrypt(token),
                 security.lookup_hash(token),
                 encrypted_config,
+                bot_username,
             )
         return str(row["id"])
 
@@ -308,6 +314,20 @@ async def list_connections(pool: asyncpg.Pool, tenant_id: str) -> list[dict[str,
     ]
 
 
+async def get_bot_username(pool: asyncpg.Pool, tenant_id: str, platform: Channel) -> str | None:
+    """نام کاربری رباتِ کانال برای لینک استارت (بدون @؛ None = تنظیم نشده)."""
+    async with pool.acquire() as conn:
+        value = await conn.fetchval(
+            """
+            SELECT bot_username FROM messenger_connections
+            WHERE tenant_id = $1 AND platform = $2 AND status <> 'DISABLED'
+            """,
+            tenant_id,
+            platform.value,
+        )
+    return (value or "").strip() or None
+
+
 async def disable_connection(pool: asyncpg.Pool, tenant_id: str, platform: Channel) -> None:
     async with pool.acquire() as conn:
         result = await conn.execute(
@@ -329,40 +349,63 @@ async def upsert_crm_config(
     pool: asyncpg.Pool,
     tenant_id: str,
     *,
-    wsdl_url: str,
+    base_url: str = "",
+    wsdl_url: str = "",
     username: str,
     password: str,
     crm_object_type_code: str = "",
+    api_mode: str = "auto",
+    verify_ssl: bool = True,
+    note_endpoint: str = "",
+    person_type_key: str = "person",
 ) -> None:
-    """ثبت/به‌روزرسانی سرور پیام‌گستر خودِ مستأجر — رمزها Fernet-encrypted."""
+    """ثبت/به‌روزرسانی سرور پیام‌گستر خودِ مستأجر — رمزها Fernet-encrypted.
+
+    دو مسیر پشتیبانی می‌شود:
+      * REST (پیشنهادی): فقط base_url + username/password;
+      * SOAP (legacy): wsdl_url (مثال …/Services/API/IBusinessNote.svc).
+    """
+    if not (base_url or wsdl_url):
+        raise ValueError("base_url یا wsdl_url الزامی است.")
+    if api_mode not in ("auto", "rest", "soap"):
+        raise ValueError("api_mode باید auto | rest | soap باشد.")
     async with pool.acquire() as conn:
         await conn.execute(
             """
             INSERT INTO tenant_crm_configs
-                (tenant_id, wsdl_url, username_encrypted, password_encrypted,
-                 crm_object_type_code, status)
-            VALUES ($1, $2, $3, $4, $5, 'UNVERIFIED')
+                (tenant_id, base_url, wsdl_url, username_encrypted,
+                 password_encrypted, crm_object_type_code, api_mode,
+                 verify_ssl, note_endpoint, person_type_key, status)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'UNVERIFIED')
             ON CONFLICT (tenant_id) DO UPDATE SET
+                base_url = EXCLUDED.base_url,
                 wsdl_url = EXCLUDED.wsdl_url,
                 username_encrypted = EXCLUDED.username_encrypted,
                 password_encrypted = EXCLUDED.password_encrypted,
                 crm_object_type_code = EXCLUDED.crm_object_type_code,
+                api_mode = EXCLUDED.api_mode,
+                verify_ssl = EXCLUDED.verify_ssl,
+                note_endpoint = EXCLUDED.note_endpoint,
+                person_type_key = EXCLUDED.person_type_key,
                 status = 'UNVERIFIED',
                 verified_at = NULL,
                 last_error = NULL,
                 updated_at = now()
             """,
             tenant_id,
-            wsdl_url,
+            base_url.strip(),
+            wsdl_url.strip(),
             security.encrypt(username),
             security.encrypt(password),
             crm_object_type_code,
+            api_mode,
+            verify_ssl,
+            note_endpoint.strip(),
+            person_type_key.strip() or "person",
         )
 
 
-async def mark_crm_verified(
-    pool: asyncpg.Pool, tenant_id: str, *, ok: bool, detail: str
-) -> None:
+async def mark_crm_verified(pool: asyncpg.Pool, tenant_id: str, *, ok: bool, detail: str) -> None:
     async with pool.acquire() as conn:
         await conn.execute(
             """
@@ -384,8 +427,9 @@ async def get_crm_config(pool: asyncpg.Pool, tenant_id: str) -> dict[str, Any] |
     async with pool.acquire() as conn:
         row = await conn.fetchrow(
             """
-            SELECT wsdl_url, username_encrypted, password_encrypted,
-                   crm_object_type_code, status
+            SELECT base_url, wsdl_url, username_encrypted, password_encrypted,
+                   crm_object_type_code, api_mode, verify_ssl, note_endpoint,
+                   person_type_key, status
             FROM tenant_crm_configs WHERE tenant_id = $1
             """,
             tenant_id,
@@ -393,10 +437,15 @@ async def get_crm_config(pool: asyncpg.Pool, tenant_id: str) -> dict[str, Any] |
     if row is None:
         return None
     return {
+        "base_url": row["base_url"],
         "wsdl_url": row["wsdl_url"],
         "username": security.decrypt(row["username_encrypted"]),
         "password": security.decrypt(row["password_encrypted"]),
         "crm_object_type_code": row["crm_object_type_code"],
+        "api_mode": row["api_mode"],
+        "verify_ssl": row["verify_ssl"],
+        "note_endpoint": row["note_endpoint"],
+        "person_type_key": row["person_type_key"],
         "status": row["status"],
     }
 
@@ -406,7 +455,8 @@ async def get_crm_status(pool: asyncpg.Pool, tenant_id: str) -> dict[str, Any] |
     async with pool.acquire() as conn:
         row = await conn.fetchrow(
             """
-            SELECT wsdl_url, status, verified_at, last_error, updated_at
+            SELECT base_url, wsdl_url, api_mode, verify_ssl, status,
+                   verified_at, last_error, updated_at
             FROM tenant_crm_configs WHERE tenant_id = $1
             """,
             tenant_id,
@@ -414,9 +464,146 @@ async def get_crm_status(pool: asyncpg.Pool, tenant_id: str) -> dict[str, Any] |
     if row is None:
         return None
     return {
-        "wsdl_url": row["wsdl_url"],
+        "base_url": row["base_url"] or None,
+        "wsdl_url": row["wsdl_url"] or None,
+        "api_mode": row["api_mode"],
+        "verify_ssl": row["verify_ssl"],
         "status": row["status"],
         "verified_at": row["verified_at"].isoformat() if row["verified_at"] else None,
         "last_error": row["last_error"],
         "updated_at": row["updated_at"].isoformat(),
+    }
+
+
+# ------------------------------------------------------------- CRM contacts
+
+
+async def upsert_crm_contact(pool: asyncpg.Pool, tenant_id: str, contact: dict[str, Any]) -> bool:
+    """ثبت/به‌روزرسانی یک مخاطب سینک‌شده — idempotent روی (tenant, crm_person_id).
+
+    ``contact`` کلیدهای: crm_person_id, crm_identity_id, display_name,
+    first_name, last_name, nick_name, mobile_phone, phones_json, email,
+    customer_number, crm_modify_date.
+    """
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            INSERT INTO crm_contacts
+                (tenant_id, crm_person_id, crm_identity_id, display_name,
+                 first_name, last_name, nick_name, mobile_phone, phones_json,
+                 email, customer_number, crm_modify_date, last_synced_at)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, now())
+            ON CONFLICT (tenant_id, crm_person_id) DO UPDATE SET
+                crm_identity_id = EXCLUDED.crm_identity_id,
+                display_name = EXCLUDED.display_name,
+                first_name = EXCLUDED.first_name,
+                last_name = EXCLUDED.last_name,
+                nick_name = EXCLUDED.nick_name,
+                mobile_phone = EXCLUDED.mobile_phone,
+                phones_json = EXCLUDED.phones_json,
+                email = EXCLUDED.email,
+                customer_number = EXCLUDED.customer_number,
+                crm_modify_date = EXCLUDED.crm_modify_date,
+                last_synced_at = now()
+            RETURNING (xmax = 0) AS inserted
+            """,
+            tenant_id,
+            contact["crm_person_id"],
+            contact.get("crm_identity_id", "") or "",
+            contact.get("display_name", "") or "",
+            contact.get("first_name", "") or "",
+            contact.get("last_name", "") or "",
+            contact.get("nick_name", "") or "",
+            contact.get("mobile_phone", "") or "",
+            contact.get("phones_json", "[]") or "[]",
+            contact.get("email", "") or "",
+            contact.get("customer_number", "") or "",
+            contact.get("crm_modify_date", "") or "",
+        )
+    return bool(row["inserted"])
+
+
+async def list_crm_contacts(
+    pool: asyncpg.Pool, tenant_id: str, *, q: str = "", limit: int = 50, offset: int = 0
+) -> dict[str, Any]:
+    """فهرست/جست‌وجوی مخاطبین سینک‌شده (نام، شماره، کد مشتری)."""
+    like = f"%{q.strip()}%" if q.strip() else None
+    async with pool.acquire() as conn:
+        total = await conn.fetchval(
+            """
+            SELECT count(*) FROM crm_contacts
+            WHERE tenant_id = $1
+              AND ($2::text IS NULL OR display_name ILIKE $2
+                   OR mobile_phone LIKE $2 OR customer_number LIKE $2)
+            """,
+            tenant_id,
+            like,
+        )
+        rows = await conn.fetch(
+            """
+            SELECT id, crm_person_id, display_name, first_name, last_name,
+                   nick_name, mobile_phone, email, customer_number,
+                   crm_modify_date, last_synced_at
+            FROM crm_contacts
+            WHERE tenant_id = $1
+              AND ($2::text IS NULL OR display_name ILIKE $2
+                   OR mobile_phone LIKE $2 OR customer_number LIKE $2)
+            ORDER BY display_name
+            LIMIT $3 OFFSET $4
+            """,
+            tenant_id,
+            like,
+            min(int(limit), 200),
+            max(int(offset), 0),
+        )
+    return {
+        "total": total,
+        "contacts": [
+            {
+                "id": str(r["id"]),
+                "crm_person_id": r["crm_person_id"],
+                "display_name": r["display_name"],
+                "mobile_phone": r["mobile_phone"] or None,
+                "email": r["email"] or None,
+                "customer_number": r["customer_number"] or None,
+                "last_synced_at": r["last_synced_at"].isoformat(),
+            }
+            for r in rows
+        ],
+    }
+
+
+async def get_crm_contact(
+    pool: asyncpg.Pool, tenant_id: str, contact_id: str
+) -> dict[str, Any] | None:
+    """جزئیات کامل یک مخاطب سینک‌شده (همراه همهٔ شماره‌ها)."""
+    import json as _json
+
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            SELECT id, crm_person_id, crm_identity_id, display_name, first_name,
+                   last_name, nick_name, mobile_phone, phones_json, email,
+                   customer_number, crm_modify_date, last_synced_at
+            FROM crm_contacts WHERE id = $1 AND tenant_id = $2
+            """,
+            contact_id,
+            tenant_id,
+        )
+    if row is None:
+        return None
+    return {
+        "id": str(row["id"]),
+        "crm_person_id": row["crm_person_id"],
+        "crm_identity_id": row["crm_identity_id"] or None,
+        "display_name": row["display_name"],
+        "first_name": row["first_name"],
+        "last_name": row["last_name"],
+        "nick_name": row["nick_name"] or None,
+        "mobile_phone": row["mobile_phone"] or None,
+        "phones": _json.loads(row["phones_json"] or "[]"),
+        "email": row["email"] or None,
+        "customer_number": row["customer_number"] or None,
+        "crm_modify_date": row["crm_modify_date"] or None,
+        "last_synced_at": row["last_synced_at"].isoformat(),
     }
