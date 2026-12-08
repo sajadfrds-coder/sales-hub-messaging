@@ -1,26 +1,25 @@
-"""اتصال SOAP به پیام‌گستر — سرویس BusinessNote (SaveBusinessNote).
+"""گیت‌وی یکپارچهٔ پیام‌گستر — REST در اولویت، SOAP پشتیبان.
+
+چرا این بازطراحی؟ نسخهٔ قبلی فقط SOAP/zeep بود و عملاً به سه دلیل وصل نمی‌شد:
+۱) WSDL دقیق (…/Services/API/IBusinessNote.svc?wsdl) را کمتر کسی می‌داند؛
+۲) zeep یک extra اختیاری بود و در محیط اجرا نصب نبود؛
+۳) ``verify_connection`` فقط WSDL را «دانلود» می‌کرد — نه اعتبارسنجی واقعی؛
+   یعنی حتی «موفق» هم شاید حساب اشتباه/سرور اشتباه بود و اولین ثبت سابقه می‌شکست.
+
+نسخهٔ جدید:
+* **REST-first**: فقط با ``base_url`` + ``username/password`` (همان ورود CRM)
+  وصل می‌شود: ``POST /api/v1/auth`` → Bearer token؛ اشخاص:
+  ``POST /api/v2/crmobject/person/find`` (مبنای سینک مخاطبین).
+* **SOAP پشتیبان**: اگر REST روی نصب شما موجود نبود (نسخه‌های قدیمی) و
+  ``wsdl_url`` (یا base_url با مسیر استاندارد /Services/API/IBusinessNote.svc)
+  تنظیم باشد، ثبت یادداشت با SOAP ادامه می‌یابد.
+* **verify واقعی**: auth + GET /api + شمارش اشخاص — با پیام فارسی دقیق
+  (401 = رمز غلط، 403 = قفل موقت، 404 = مسیر/نسخه، timeout، گواهی self-signed).
+* **verify_ssl=false** برای سرورهای on-premise با گواهی self-signed.
 
 ⚠️ نکتهٔ حیاتی معماری (FR-036): «خطای CRM هرگز باعث ارسال مجدد پیام
-نمی‌شود» — چرخهٔ عمر CRM کاملاً مستقل از چرخهٔ عمر ارسال است. این کلاس فقط
-توسط ``CrmSyncWorker`` و از صف ``crm_activity_sync`` فراخوانی می‌شود؛
-خطای آن فقط در همین صف retry می‌شود و هیچ تأثیری روی ``send_target_items``
-ندارد.
-
-مبنا (سند SRS، بخش ۸.۱ و مراجع [2] و [3]):
-* پورتال توسعه‌دهندگان پیام‌گستر فهرست سرویس‌های SOAP از جمله
-  ``IAuthentication.svc``، ``IIdentity.svc``، ``IUser.svc`` و ``IBusinessNote.svc``
-  را مستند کرده است؛ متد ``SaveBusinessNote`` با فیلدهای Subject، Content،
-  CrmObjectTypeCode و IdentityId و خروجی CrmId.
-* احراز هویت با حساب سرویس کم‌اختیار (userName/password) انجام می‌شود؛
-  رمز کاربران هرگز ذخیره نمی‌شود.
-
-پیاده‌سازی: کلاینت zeep «همگام» است و کل فراخوانی SOAP (ساخت کلاینت +
-فراخوانی متد) داخل ``asyncio.to_thread`` انجام می‌شود تا event loop
-worker قفل نشود. zeep عمداً داخل متد import می‌شود تا نبود extra مربوطه
-(``pip install 'sales-hub-messaging[crm]'``) با پیام فارسی روشن شود.
-
-⚠️ نام دقیق پارامترها/namespace به WSDL نصب سازمان شما بستگی دارد؛
-این کلاس «نقطهٔ اتصال» است و در فاز کشف فنی (فاز ۰) تطبیق داده می‌شود.
+نمی‌شود» — این کلاس فقط توسط ``CrmSyncWorker`` (صف crm_activity_sync) و
+``ContactSyncService`` فراخوانی می‌شود.
 """
 
 from __future__ import annotations
@@ -31,23 +30,59 @@ import threading
 from typing import Any
 
 from sales_hub_messaging.config import CrmSettings
+from sales_hub_messaging.crm.payamgostar_rest import (
+    PayamgostarRestClient,
+    PersonPage,
+)
 from sales_hub_messaging.domain.ports import CrmError, CrmGateway
 
 logger = logging.getLogger(__name__)
 
 _DEDUP_NOTE_SUFFIX = " [dedup:{marker}]"
 
+#: مسیر استاندارد سرویس SOAP ثبت یادداشت — وقتی فقط base_url داده شده باشد.
+_SOAP_BUSINESS_NOTE_PATH = "/Services/API/IBusinessNote.svc"
+
 
 class PayamgostarCrmGateway(CrmGateway):
-    def __init__(self, settings: CrmSettings) -> None:
-        if not settings.wsdl_url:
-            raise ValueError("SHM_CRM__WSDL_URL تنظیم نشده است")
-        self._settings = settings
-        self._client: Any = None
-        self._operations: set[str] = set()
-        self._lock = threading.Lock()  # ساخت تنبها کلاینت zeep در to_thread
+    """گیت‌وی دو-پروتکلی پیام‌گستر (REST ↔ SOAP) برای یک مستأجر.
 
-    # --------------------------------------------------------------------- api
+    ``api_mode``: auto (پیش‌فرض) | rest | soap — در حالت auto ابتدا REST؛
+    در صورت نبود مسیر/خطای شبکه، SOAP (در صورت قابل استخراج بودن نشانی) امتحان
+    می‌شود و حالتِ موفق برای فراخوانی‌های بعدی کش می‌شود.
+    """
+
+    def __init__(self, settings: CrmSettings) -> None:
+        if not (settings.base_url or settings.wsdl_url):
+            raise ValueError(
+                "برای اتصال به پیام‌گستر، base_url (REST — پیشنهادی) یا wsdl_url "
+                "(SOAP) تنظیم شود. مثال: SHM_CRM__BASE_URL=https://crm.company.ir"
+            )
+        if settings.api_mode not in ("auto", "rest", "soap"):
+            raise ValueError("api_mode باید auto | rest | soap باشد")
+        self._settings = settings
+        self._rest: PayamgostarRestClient | None = None
+        if settings.base_url and settings.api_mode != "soap":
+            self._rest = PayamgostarRestClient(
+                base_url=settings.base_url,
+                username=settings.username,
+                password=settings.password,
+                timeout_s=settings.timeout_s,
+                verify_ssl=settings.verify_ssl,
+                person_type_key=settings.person_type_key,
+                note_endpoint=settings.note_endpoint,
+            )
+        self._soap_client: Any = None
+        self._soap_operations: set[str] = set()
+        self._soap_lock = threading.Lock()  # ساخت تنبها کلاینت zeep در to_thread
+        # حالت تشخیص‌داده‌شده برای ثبت یادداشت: "rest" | "soap" | None
+        self._note_mode: str | None = None
+
+    async def close(self) -> None:
+        if self._rest is not None:
+            await self._rest.close()
+
+    # ------------------------------------------------------------ notes (write)
 
     async def save_business_note(
         self,
@@ -58,115 +93,255 @@ class PayamgostarCrmGateway(CrmGateway):
         crm_object_type_code: str | None = None,
         dedup_marker: str | None = None,
     ) -> str | None:
-        """ثبت یادداشت روی پروندهٔ هویت مشتری در پیام‌گستر (SaveBusinessNote).
+        """ثبت یادداشت روی پروندهٔ هویت مشتری در پیام‌گستر.
 
-        ``dedup_marker``: چون SOAP هم ممکن است timeout بدهد درحالی‌که یادداشت
-        «ثبت شده» است، نشانهٔ یکتا (مثل ``SH:1A2B3C4D``) در «انتهای Subject»
-        قرار می‌گیرد تا retryها نوتِ تکراری را قابل تشخیص بدهند؛ در صورت
-        وجود متد استعلام (GetBusinessNote) پیش از ثبت تکراری چک می‌شود.
+        ``dedup_marker``: چون هم REST و هم SOAP ممکن است timeout بدهند درحالی‌که
+        یادداشت «ثبت شده» است، نشانهٔ یکتا در انتهای Subject قرار می‌گیرد تا
+        retryها نوتِ تکراری را قابل تشخیص بدهند.
         """
         if dedup_marker:
             subject = _append_marker(subject, dedup_marker)
+        code = crm_object_type_code or self._settings.crm_object_type_code
 
+        rest = self._rest
+        if rest is not None and self._note_mode != "soap":
+            try:
+                crm_id = await rest.create_note(
+                    identity_id=identity_id,
+                    subject=subject,
+                    content=content,
+                    crm_object_type_code=code,
+                )
+            except CrmError as exc:
+                if self._settings.api_mode == "rest" or not _soap_worth_trying(exc):
+                    raise
+                logger.warning("ثبت یادداشت REST ناموفق (%s)؛ SOAP امتحان می‌شود", exc.code)
+            else:
+                self._note_mode = "rest"
+                return crm_id
+        # SOAP (تنظیم صریح یا fallback)
+        return await self._save_soap(identity_id, subject, content, code, dedup_marker)
+
+    async def _save_soap(
+        self, identity_id: str, subject: str, content: str, code: str, dedup_marker: str | None
+    ) -> str | None:
         def _call() -> str | None:
-            client, operations = self._ensure_client()
+            client, operations = self._ensure_soap_client()
             if (
                 dedup_marker
                 and "GetBusinessNote" in operations
-                and _note_exists(client, self._settings, identity_id, dedup_marker)
+                and _soap_note_exists(client, self._settings, identity_id, dedup_marker)
             ):
                 logger.info(
                     "یادداشت با marker=%s قبلاً ثبت شده؛ از ثبت تکراری صرف‌نظر شد",
                     dedup_marker,
                 )
                 return None
-            code = crm_object_type_code or self._settings.crm_object_type_code
-            try:
-                result = client.service.SaveBusinessNote(
-                    userName=self._settings.username,
-                    password=self._settings.password,
-                    subject=subject,
-                    content=content,
-                    identityId=identity_id,
-                    crmObjectTypeCode=code,
-                )
-            except Exception as exc:
-                raise _to_crm_error(exc) from exc
+            result = client.service.SaveBusinessNote(
+                userName=self._settings.username,
+                password=self._settings.password,
+                subject=subject,
+                content=content,
+                identityId=identity_id,
+                crmObjectTypeCode=code,
+            )
             crm_id = getattr(result, "CrmId", None) or result
             return str(crm_id) if crm_id else None
 
-        return await asyncio.to_thread(_call)
+        try:
+            crm_id = await asyncio.to_thread(_call)
+        except Exception as exc:
+            raise _to_crm_error(exc) from exc
+        self._note_mode = "soap"
+        return crm_id
 
-    # ------------------------------------------------------------------ helper
+    # --------------------------------------------------------- persons (read)
 
-    def _ensure_client(self) -> tuple[Any, set[str]]:
-        """ساخت تنبها (lazy) کلاینت همگام zeep — فقط داخل thread فراخوانی شود."""
-        if self._client is not None:
-            return self._client, self._operations
-        with self._lock:
-            if self._client is None:
-                try:
-                    from zeep import Client
-                    from zeep.transports import Transport
-                except ImportError as exc:  # pragma: no cover
-                    raise ImportError(
-                        "برای اتصال به CRM، extra مربوطه را نصب کنید: "
-                        "pip install 'sales-hub-messaging[crm]' (zeep)"
-                    ) from exc
-                transport = Transport(timeout=self._settings.timeout_s)
-                client = Client(self._settings.wsdl_url, transport=transport)
-                try:
-                    operations = set(client.service._operations)
-                except AttributeError:  # pragma: no cover — WSDL بدون سرویس
-                    operations = set()
-                self._client, self._operations = client, operations
-        return self._client, self._operations
+    async def find_persons(
+        self,
+        *,
+        page_number: int = 1,
+        page_size: int = 50,
+        queries: list[dict[str, Any]] | None = None,
+    ) -> PersonPage:
+        """صفحهٔ اشخاص — مبنای سینک مخاطبین (فقط REST)."""
+        client = self._require_rest("خواندن اشخاص")
+        try:
+            return await client.find_persons(
+                page_number=page_number, page_size=page_size, queries=queries
+            )
+        except CrmError as exc:
+            raise _restyle_read_error(exc) from exc
 
-    def supports(self, operation: str) -> bool:
-        """بهترین تلاش: اگر کلاینت هنوز ساخته نشده فقط False برمی‌گرداند."""
-        return operation in self._operations
+    async def get_person(self, person_id: str) -> dict[str, Any]:
+        """جزئیات کامل یک شخص (PhoneContacts و…) — فقط REST."""
+        client = self._require_rest("خواندن جزئیات شخص")
+        try:
+            return await client.get_person(person_id)
+        except CrmError as exc:
+            raise _restyle_read_error(exc) from exc
+
+    def _require_rest(self, action: str) -> PayamgostarRestClient:
+        if self._rest is None:
+            raise CrmError(
+                "crm_rest_not_configured",
+                f"{action} فقط با REST ممکن است؛ base_url پیام‌گستر را تنظیم کنید "
+                "(مثلاً https://crm.company.ir یا https://company.payamgostar.com).",
+                transient=False,
+            )
+        return self._rest
+
+    # ------------------------------------------------------------------ verify
 
     async def verify_connection(self) -> tuple[bool, str]:
-        """تأیید اتصال برای onboarding مستأجر (فاز R&D) — best-effort.
+        """تأیید «واقعی» اتصال: احراز هویت + فراخوانی زنده + شمارش اشخاص.
 
-        ۱) WSDL بارگذاری می‌شود (نشانی سرور/گواهی/دسترسی شبکه تایید می‌شود).
-        ۲) نام سرویس‌های موجود گزارش می‌شود (SaveBusinessNote و استعلام‌ها).
+        ترتیب در حالت auto: REST (خروجی غنی) → در صورت شکست، SOAP (WSDL) →
+        در صورت نبود SOAP، همان خطای REST با راهنمای دقیق برمی‌گردد.
 
-        ⚠️ «اعتبار username/password» فقط با اولین فراخوانی واقعی SOAP قطعی
-        می‌شود؛ این متد اتصال/نشانی را تایید می‌کند و فهرست سرویس‌ها را
-        برمی‌گرداند تا خطای پیکربندی واضح باشد. خطای احراز هویت در اولین
-        ثبت سابقه با پیام روشن به NEEDS_REVIEW می‌رود (بدون retry).
+        ⚠️ اگر خطای REST از جنس «اعتبار نادرست/قفل» باشد، SOAP هم با همان
+        حساب شکست می‌خورد؛ بدون امتحان، همان خطای REST برمی‌گردد (رمزها در
+        هر دو پروتکل یکی‌اند).
         """
+        if self._rest is not None:
+            ok, detail = await self._rest.verify()
+            if ok:
+                return True, detail
+            if self._settings.api_mode == "rest":
+                return False, detail
+            if _is_credentials_error(detail):
+                return False, detail
+            logger.warning("تأیید REST ناموفق: %s — SOAP بررسی می‌شود", detail)
+        # SOAP (تنظیم صریح یا auto-fallback)
+        soap_detail = await self._verify_soap()
+        if soap_detail is not None:
+            ok_soap, soap_msg = soap_detail
+            if ok_soap:
+                return True, f"{soap_msg} (حالت SOAP — REST در دسترس نبود)"
+            if self._rest is None:
+                return False, soap_msg
+            _, rest_detail = await self._rest.verify()
+            return False, f"REST: {rest_detail} | SOAP: {soap_msg}"
+        # نه REST جواب داد و نه SOAP قابل امتحان بود
+        _, rest_detail = await self._rest.verify() if self._rest else (False, "")
+        return False, rest_detail or ("هیچ مسیر اتصالی پیکربندی نشده است (base_url یا wsdl_url).")
+
+    async def _verify_soap(self) -> tuple[bool, str] | None:
+        """تأیید SOAP — None یعنی SOAP قابل امتحان نیست (نشانی/وابستگی نبود)."""
+
         def _check() -> set[str]:
-            _, operations = self._ensure_client()
+            _, operations = self._ensure_soap_client()
             return operations
 
         try:
             operations = await asyncio.to_thread(_check)
         except ImportError as exc:
-            return False, str(exc)
-        except Exception as exc:  # noqa: BLE001 — WSDL/شبکه/اعتبار
+            logger.info("SOAP در دسترس نیست: %s", exc)
+            return None
+        except Exception as exc:  # noqa: BLE001
             return False, f"بارگذاری WSDL ناموفق بود: {exc}"
-
         has_save = "SaveBusinessNote" in operations
         summary = ", ".join(sorted(operations)[:8]) or "(بدون سرویس)"
-        detail = f"WSDL معتبر است؛ سرویس‌ها: {summary}"
-        if not has_save:
-            detail += (
-                " — ⚠️ سرویس SaveBusinessNote در WSDL یافت نشد؛ "
-                "نشانی/نسخهٔ سرویس را بررسی کنید."
+        if has_save:
+            return True, (
+                f"SOAP متصل است (WSDL معتبر، سرویس‌ها: {summary}) — اعتبار حساب"
+                " در اولین ثبت واقعی قطعی می‌شود."
             )
-        return True, detail
+        return False, f"WSDL بارگذاری شد اما SaveBusinessNote ندارد؛ سرویس‌ها: {summary}"
+
+    # ---------------------------------------------------------------- support
+
+    def _soap_wsdl_url(self) -> str | None:
+        """نشانی WSDL: تنظیم صریح، یا ساخت از base_url با مسیر استاندارد."""
+        if self._settings.wsdl_url:
+            url = self._settings.wsdl_url.strip()
+        elif self._settings.base_url:
+            url = self._settings.base_url.rstrip("/") + _SOAP_BUSINESS_NOTE_PATH
+        else:
+            return None
+        if "?" not in url and url.lower().endswith(".svc"):
+            # WCF: wsdl کامل در ?singleWsdl (چندپرونده‌ای در ?wsdl)
+            url += "?singleWsdl"
+        return url
+
+    def _ensure_soap_client(self) -> tuple[Any, set[str]]:
+        """ساخت تنباً (lazy) کلاینت همگام zeep — فقط داخل thread فراخوانی شود."""
+        if self._soap_client is not None:
+            return self._soap_client, self._soap_operations
+        with self._soap_lock:
+            if self._soap_client is None:
+                try:
+                    import requests
+                    from zeep import Client
+                    from zeep.transports import Transport
+                except ImportError as exc:  # pragma: no cover — extra نصب نیست
+                    raise ImportError(
+                        "برای حالت SOAP، extra مربوطه را نصب کنید: "
+                        "pip install 'sales-hub-messaging[crm]' (zeep)"
+                    ) from exc
+                wsdl = self._soap_wsdl_url()
+                if not wsdl:
+                    raise ValueError("نشانی SOAP (wsdl_url/base_url) موجود نیست")
+                session = requests.Session()
+                session.verify = self._settings.verify_ssl
+                client = Client(
+                    wsdl, transport=Transport(timeout=self._settings.timeout_s, session=session)
+                )
+                try:
+                    operations = set(client.service._operations)
+                except AttributeError:  # pragma: no cover — WSDL بدون سرویس
+                    operations = set()
+                self._soap_client, self._soap_operations = client, operations
+        return self._soap_client, self._soap_operations
+
+    def supports(self, operation: str) -> bool:
+        """بهترین تلاش: اگر کلاینت هنوز ساخته نشده فقط False برمی‌گرداند."""
+        return operation in self._soap_operations
+
+
+def _soap_worth_trying(exc: CrmError) -> bool:
+    """کدام خطاهای REST «سزاوار» fallback به SOAP هستند؟
+
+    * خطای شبکه/timeout/5xx → شاید نصبِ REST در دسترس نیست؛ SOAP ارزش امتحان دارد.
+    * endpoint_not_found → نسخهٔ قدیمی؛ SOAP جایگزین منطقی است.
+    * اعتبارسنجی/401 → SOAP هم با همان رمز شکست می‌خورد؛ امتحان بی‌فایده.
+    """
+    if not exc.transient:
+        return exc.code in ("crm_note_endpoint_not_found", "crm_endpoint_not_found")
+    return True
+
+
+def _is_credentials_error(detail: str) -> bool:
+    """آیا جزئیات خطای REST از جنس «رمز اشتباه/قفل» است؟
+
+    این خطاها پروتکل‌مستقل‌اند (همان حساب در SOAP هم استفاده می‌شود).
+    """
+    markers = ("401", "403", "رمز", "قفل")
+    return any(marker in detail for marker in markers)
+
+
+def _restyle_read_error(exc: CrmError) -> CrmError:
+    """پیام خطای خواندن اشخاص را برای زمینهٔ سینک شفاف‌تر می‌کند."""
+    if exc.code == "crm_invalid_credentials":
+        return CrmError(
+            exc.code,
+            "نام کاربری/رمز پیام‌گستر برای سینک مخاطبین معتبر نیست (401).",
+            transient=False,
+        )
+    return exc
+
+
+# ---------------------------------------------------------------------- SOAP helpers
 
 
 def _append_marker(subject: str, marker: str) -> str:
-    """نشانهٔ dedup در انتهای Subject — retryهای SOAP نوت تکراری را قابل تشخیص می‌کنند."""
+    """نشانهٔ dedup در انتهای Subject — retryها نوت تکراری را قابل تشخیص می‌کنند."""
     if marker in subject:
         return subject
     return f"{subject}{_DEDUP_NOTE_SUFFIX.format(marker=marker)}"
 
 
-def _note_exists(client: Any, settings: CrmSettings, identity_id: str, marker: str) -> bool:
+def _soap_note_exists(client: Any, settings: CrmSettings, identity_id: str, marker: str) -> bool:
     """بررسی best-effort برای جلوگیری از یادداشت تکراری در retry."""
     try:
         result = client.service.GetBusinessNote(
@@ -179,6 +354,21 @@ def _note_exists(client: Any, settings: CrmSettings, identity_id: str, marker: s
     return marker in str(result)
 
 
+def _to_crm_error(exc: Exception) -> CrmError:
+    name = type(exc).__name__
+    message = str(exc)[:300]
+    if "Fault" in name:
+        # خطای منطقی SOAP (اعتبارسنجی/مجوز) → تکرار بی‌فایده
+        return CrmError(f"soap_fault:{name}", message, transient=False)
+    if "Timeout" in name or "Transport" in name or "Connection" in name:
+        # خطای شبکه/timeout → تکرار در صف CRM منطقی است
+        return CrmError(f"soap_transport:{name}", message, transient=True)
+    return CrmError(f"soap_error:{name}", message, transient=True)
+
+
+# ---------------------------------------------------------------------- note render
+
+
 def render_business_note(payload: dict[str, Any]) -> tuple[str, str]:
     """ساخت Subject/Content یادداشت CRM از payload صف همگام‌سازی."""
     platform = payload["platform"]
@@ -186,9 +376,7 @@ def render_business_note(payload: dict[str, Any]) -> tuple[str, str]:
     files = payload.get("files", [])
     names = "، ".join(f.get("name", "") for f in files) or "—"
 
-    subject = (
-        f"[{payload.get('marker', 'SH')}] ارسال محتوای فروش ({platform}) — نتیجه: {result}"
-    )
+    subject = f"[{payload.get('marker', 'SH')}] ارسال محتوای فروش ({platform}) — نتیجه: {result}"
 
     lines = [
         f"کانال: {platform}",
@@ -209,15 +397,3 @@ def render_business_note(payload: dict[str, Any]) -> tuple[str, str]:
     if result == "UNKNOWN":
         lines.append("توجه: وضعیت ارسال «نامشخص» است؛ پیام ممکن است رسیده باشد.")
     return subject, "\n".join(lines)
-
-
-def _to_crm_error(exc: Exception) -> CrmError:
-    name = type(exc).__name__
-    message = str(exc)[:300]
-    if "Fault" in name:
-        # خطای منطقی SOAP (اعتبارسنجی/مجوز) → تکرار بی‌فایده
-        return CrmError(f"soap_fault:{name}", message, transient=False)
-    if "Timeout" in name or "Transport" in name or "Connection" in name:
-        # خطای شبکه/timeout → تکرار در صف CRM منطقی است
-        return CrmError(f"soap_transport:{name}", message, transient=True)
-    return CrmError(f"soap_error:{name}", message, transient=True)
