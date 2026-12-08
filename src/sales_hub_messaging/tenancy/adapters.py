@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 
@@ -120,13 +121,19 @@ def _overlay(defaults: Any, config: dict[str, Any]) -> Any:
 
 
 class TenantAdapterRegistry:
-    """کش (tenant_id, platform) → adapter با ساخت تنباً از DB."""
+    """کش (tenant_id, platform) → adapter با ساخت تنباً از DB.
+
+    ساخت آداپتور با قفل per-key محافظت می‌شود (double-checked): اگر چند
+    کوروتین هم‌زمان اولین ارسالِ یک (مستأجر، پلتفرم) را پردازش کنند، فقط یکی
+    آداپتور را می‌سازد/start می‌کند — ساخت دوتایی هم‌زمان یعنی دو اتصال
+    MTProto/httpx باز که یکی از آن‌ها بدون بسته‌شدن نشت می‌کند.
+    """
 
     def __init__(self, pool: asyncpg.Pool, settings: Settings) -> None:
         self._pool = pool
         self._settings = settings
         self._cache: dict[tuple[str, Channel], MessagingAdapter] = {}
-        self._locks: dict[tuple[str, Channel], Any] = {}
+        self._locks: dict[tuple[str, Channel], asyncio.Lock] = {}
 
     async def get(self, tenant_id: str, platform: Channel) -> MessagingAdapter:
         """آداپتور اختصاصی مستأجر؛ نبود اتصال = خطای قطعی (FAILED, نه retry)."""
@@ -134,16 +141,21 @@ class TenantAdapterRegistry:
         adapter = self._cache.get(key)
         if adapter is not None:
             return adapter
-        config = await store.get_connection_config(self._pool, tenant_id, platform)
-        if config is None:
-            raise PermanentSendError(
-                "tenant_channel_not_configured",
-                f"مستأجر برای پلتفرم {platform.value} اتصال فعالی ثبت نکرده است؛ "
-                "ابتدا از پنل/API اتصال را ثبت و verify کنید.",
-            )
-        adapter = build_adapter(platform, config, self._settings)
-        await adapter.start()  # MTProto: اتصال lazy فقط در اولین استفادهٔ واقعی
-        self._cache[key] = adapter
+        lock = self._locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            adapter = self._cache.get(key)  # double-check زیر قفل
+            if adapter is not None:
+                return adapter
+            config = await store.get_connection_config(self._pool, tenant_id, platform)
+            if config is None:
+                raise PermanentSendError(
+                    "tenant_channel_not_configured",
+                    f"مستأجر برای پلتفرم {platform.value} اتصال فعالی ثبت نکرده است؛ "
+                    "ابتدا از پنل/API اتصال را ثبت و verify کنید.",
+                )
+            adapter = build_adapter(platform, config, self._settings)
+            await adapter.start()  # MTProto: اتصال lazy فقط در اولین استفادهٔ واقعی
+            self._cache[key] = adapter
         logger.info(
             "tenant adapter built tenant=%s platform=%s",
             _short(tenant_id),
@@ -154,6 +166,7 @@ class TenantAdapterRegistry:
     async def invalidate(self, tenant_id: str, platform: Channel) -> None:
         """بازنویسی اتصال مستأجر → آداپتور قبلی دور ریخته می‌شود."""
         key = (tenant_id, platform)
+        self._locks.pop(key, None)  # قفل تازه برای ساختِ بعدی
         adapter = self._cache.pop(key, None)
         if adapter is not None:
             try:
@@ -172,6 +185,7 @@ class TenantAdapterRegistry:
                     platform.value,
                 )
             self._cache.pop((tenant_id, platform), None)
+        self._locks.clear()
 
 
 def _short(tenant_id: str) -> str:
