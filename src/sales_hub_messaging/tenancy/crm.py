@@ -41,14 +41,21 @@ class TenantCrmResolver:
         if config is not None:
             gateway = PayamgostarCrmGateway(
                 CrmSettings(
-                    wsdl_url=config["wsdl_url"],
+                    base_url=config.get("base_url", ""),
+                    wsdl_url=config.get("wsdl_url", ""),
                     username=config["username"],
                     password=config["password"],
                     crm_object_type_code=config["crm_object_type_code"],
+                    api_mode=config.get("api_mode", "auto"),
+                    verify_ssl=config.get("verify_ssl", True),
+                    note_endpoint=config.get("note_endpoint", ""),
+                    person_type_key=config.get("person_type_key", "person"),
                     timeout_s=self._settings.crm.timeout_s,
                 )
             )
-        elif tenant_id == SYSTEM_TENANT_ID and self._settings.crm.wsdl_url:
+        elif tenant_id == SYSTEM_TENANT_ID and (
+            self._settings.crm.base_url or self._settings.crm.wsdl_url
+        ):
             # استقرار تک‌کاربره: CRM سراسری از Settings (سازگاری رو به عقب)
             gateway = PayamgostarCrmGateway(self._settings.crm)
         else:

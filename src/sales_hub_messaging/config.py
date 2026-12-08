@@ -27,7 +27,19 @@ class StorageSettings(BaseModel):
     root: str = "/srv/sales-hub/storage"
 
 
-class BaleSettings(BaseModel):
+class _StartLinkMixin(BaseModel):
+    """پشتیبانی لینک استارت ربات — حل مشکل کلد-استارت (FR-040).
+
+    اگر مخاطب هنوز ربات را استارت نکرده باشد (``started_at IS NULL``)،
+    SendWorker لینک استارت همان کانال را به متن پیام الصاق می‌کند تا گیرنده
+    با یک کلیک، گفتگو با ربات را شروع کند و ارسال‌های بعدی (شامل فایل)
+    ممکن شود.
+    """
+
+    bot_username: str = ""  # مثال: MySalesBot (بدون @) — برای ساخت لینک استارت
+
+
+class BaleSettings(_StartLinkMixin):
     token: str = ""
     # مسیر business برای اطلاع‌رسانی به کاربرانی که قبلاً بازو را start کرده‌اند:
     # https://tapi.bale.ai/business/bot{TOKEN}  (سهمیهٔ مستقل — docs.bale.ai)
@@ -42,8 +54,8 @@ class BaleSettings(BaseModel):
     upload_chat_id: str = ""  # chat_id خصوصی برای bootstrap شدن file_id
 
 
-class BaleSafirSettings(BaseModel):
-    """سرویس سفیر بله — ارسال سازمانی با «شماره موبایل» (docs.bale.ai/safir).
+class BaleSafirSettings(_StartLinkMixin):
+    """سرویس سفیر بله — ارسال سازمانی با شماره موبایل (docs.bale.ai/safir).
 
     * احراز هویت: هدر ``api-access-key`` (از پنل کسب‌وکار بله بعد از ساخت «سفیر»)
     * ``bot_id``: شناسهٔ عددی بازوی ارسال‌کننده
@@ -59,7 +71,7 @@ class BaleSafirSettings(BaseModel):
     max_document_mb: int = 500  # سقف مستند upload_file سفیر
 
 
-class EitaaSettings(BaseModel):
+class EitaaSettings(_StartLinkMixin):
     token: str = ""
     base_url: str = "https://eitaayar.ir/api"
     proxy: str | None = None
@@ -67,7 +79,7 @@ class EitaaSettings(BaseModel):
     max_document_mb: int = 30  # عدد قطعی نیست؛ در POC تأیید شود
 
 
-class RubikaSettings(BaseModel):
+class RubikaSettings(_StartLinkMixin):
     token: str = ""
     base_url: str = "https://botapi.rubika.ir/v3"
     proxy: str | None = None
@@ -75,7 +87,7 @@ class RubikaSettings(BaseModel):
     max_document_mb: int = 50  # عدد قطعی نیست؛ در POC تأیید شود
 
 
-class TelegramBotSettings(BaseModel):
+class TelegramBotSettings(_StartLinkMixin):
     token: str = ""
     base_url: str = "https://api.telegram.org"
     # api.telegram.org از شبکهٔ ایران فیلتر است؛ بدون proxy کار نمی‌کند.
@@ -109,12 +121,41 @@ class WorkerSettings(BaseModel):
 
 
 class CrmSettings(BaseModel):
-    """سرویس‌های SOAP پیام‌گستر (BusinessNote) — WSDL نصب سازمان."""
+    """اتصال به پیام‌گستر — دو مسیر:
 
+    1) REST (پیشنهادی — ساده و رسمی):
+         base_url: ریشهٔ سرور پیام‌گستر شما؛ مثال:
+             https://crm.mycompany.ir
+             https://mycompany.payamgostar.com
+         احراز هویت: POST /api/v1/auth (یا /api/v2/auth/login) با همان
+         username/password ورود به CRM → access_token (Bearer).
+    2) SOAP (legacy):
+         wsdl_url: مثال https://crm.mycompany.ir/Services/API/IBusinessNote.svc
+
+    api_mode:
+      * ``auto``  → اول REST؛ اگر نشد و wsdl_url هست، SOAP امتحان می‌شود؛
+      * ``rest``  → فقط REST؛
+      * ``soap``  → فقط SOAP (رفع الزام REST در نسخه‌های قدیمی).
+
+    verify_ssl: سرورهای on-premise پیام‌گستر گاهی گواهی self-signed دارند؛
+    در آن حالت false کنید (بهتر: گواهی را در سیستم نصب کنید).
+
+    note_endpoint: مسیر REST ثبت یادداشت؛ پیش‌فرض تشخیص خودکار از میان
+    مسیرهای متداول (crmobject/note/create و businessnote/create) است؛ اگر سرور
+    شما مسیر دیگری دارد اینجا تنظیم کنید.
+
+    person_type_key: مقدار TypeKey سرویس person/find (پیش‌فرض «person»).
+    """
+
+    base_url: str = ""
     wsdl_url: str = ""
     username: str = ""
     password: str = ""
+    api_mode: str = "auto"  # auto | rest | soap
+    verify_ssl: bool = True
     crm_object_type_code: str = ""
+    note_endpoint: str = ""
+    person_type_key: str = "person"
     timeout_s: float = 30.0
 
 
