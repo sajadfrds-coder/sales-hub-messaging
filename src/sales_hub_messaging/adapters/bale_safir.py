@@ -137,7 +137,9 @@ class BaleSafirAdapter(MessagingAdapter, BaseHttpAdapter):
             self._file_ids.move_to_end(cache_key)  # LRU: تازه‌ترین در انتها
         if file_id is None:
             try:
-                async with file_path.open("rb") as fh:
+                # ⚠️ فایلِ sync با «async with» باز نمی‌شود (باگ تاریخی:
+                # TypeError → UNKNOWN؛ آپلود سفیر هرگز انجام نمی‌شد).
+                with file_path.open("rb") as fh:
                     upload = await self._post(
                         "api/v3/upload_file",
                         files={"file": (file_path.name, fh, "application/pdf")},
