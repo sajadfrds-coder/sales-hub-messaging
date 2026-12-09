@@ -1,0 +1,220 @@
+"""وب‌هوک استارت ربات — حلقهٔ نهایی مشکل «کلد-استارت».
+
+کاربر روی لینک استارتِ پیامک‌شده کلیک می‌کند (``https://ble.ir/<bot>?start=<ref_code>``)
+→ پیام‌رسان ``/start <ref_code>`` را به بات می‌فرستد
+→ پلتفرم Update را به ``POST /api/v1/webhooks/{platform}/{secret}`` می‌آورد
+→ این ماژول:
+
+    ۱) اتصال (و در نتیجه مستأجر + کانال) را از رازِ مسیر شناسایی می‌کند؛
+    ۲) ``ref_code`` را به آیتم صف و از آن به مخاطب CRM برمی‌گرداند؛
+    ۳) chat_id را با هویت همان مشتری «بات» می‌کند (register + STARTED)؛
+    ۴) روی مخاطب مبدأ (شماره‌موس) هم STARTED ثبت می‌کند تا پیام‌های بعدی
+       دیگر لینک استارت الصاق نکنند؛
+    ۵) پیام خوش‌آمد می‌فرستد — از این پس فایل‌ها مستقیم در چت بات می‌روند.
+
+بدون ref_code (استارت معمولی): مخاطبِ باتِ «بدون هویت CRM» ثبت می‌شود تا
+ارسال به chat_id ممکن باشد؛ اتصال به مشتریِ CRM بعداً (با پیامک بعدی که
+ref_code دارد یا تطبیق دستی) انجام می‌شود.
+
+پاسخ همیشه 200/ok است تا پلتفرم retry نکند؛ خطاها فقط لاگ می‌شوند.
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+from fastapi import APIRouter, Request
+
+from sales_hub_messaging.config import Settings
+from sales_hub_messaging.domain.enums import Channel, ConsentEventType
+from sales_hub_messaging.sending import outbox
+from sales_hub_messaging.tenancy import store
+from sales_hub_messaging.tenancy.store import SYSTEM_TENANT_ID
+
+logger = logging.getLogger(__name__)
+
+#: کانال‌هایی که Update «تلگرام‌مانند» می‌فرستند و وب‌هوک دارند.
+WEBHOOK_PLATFORMS = (Channel.BALE, Channel.TELEGRAM_BOT)
+
+WELCOME_BOUND = (
+    "سلام!\n"
+    "اتصال شما با موفقیت انجام شد. از این پس فایل‌ها و پیام‌های ما "
+    "مستقیم در همین گفتگو برایتان ارسال می‌شود."
+)
+WELCOME_PLAIN = (
+    "سلام!\n"
+    "خوش آمدید. از این پس فایل‌ها و پیام‌های ما مستقیم در همین گفتگو "
+    "برایتان ارسال می‌شود."
+)
+
+_REF_PREFIXES = ("/start ", "/start@")
+
+
+def build_webhook_router(pool: Any, settings: Settings) -> APIRouter:
+    """Router وب‌هوک — بدون احراز هویت هدری؛ رازِ یکتا «در مسیر» است."""
+    router = APIRouter(prefix="/api/v1/webhooks", tags=["webhooks"])
+
+    @router.post("/{platform}/{secret}", summary="دریافت Update پیام‌رسان (بله/تلگرام)")
+    async def receive(platform: str, secret: str, request: Request) -> dict[str, Any]:
+        update = await _parse_update(request)
+        try:
+            channel = Channel(platform)
+        except ValueError:
+            logger.warning("webhook: platform نامعتبر (%s)", platform)
+            return {"ok": False, "error": "unknown_platform"}
+        if channel not in WEBHOOK_PLATFORMS:
+            return {"ok": False, "error": "unsupported_platform"}
+
+        tenant_id = await _resolve_tenant(pool, settings, channel, secret)
+        if tenant_id is None:
+            logger.warning("webhook: راز نامعتبر (platform=%s)", platform)
+            return {"ok": False, "error": "invalid_secret"}
+
+        chat_id, text = _extract_chat_and_text(update)
+        if chat_id is None:
+            return {"ok": True, "ignored": "no_message"}
+
+        text = (text or "").strip()
+        if not text.startswith("/start"):
+            return {"ok": True, "ignored": "not_start"}
+
+        ref_code = _extract_ref_code(text)
+        bound = await _bind_start(pool, tenant_id, channel, chat_id, ref_code)
+        await _send_welcome(pool, settings, tenant_id, channel, chat_id, bound)
+        logger.info(
+            "webhook start tenant=%s platform=%s ref=%s bound=%s",
+            tenant_id[:8],
+            channel.value,
+            ref_code or "-",
+            bound,
+        )
+        return {"ok": True, "bound": bound}
+
+    return router
+
+
+# --------------------------------------------------------------------- helpers
+
+
+async def _resolve_tenant(
+    pool: Any, settings: Settings, channel: Channel, secret: str
+) -> str | None:
+    """شناسایی مستأجر: راز ایستا (system) یا راز اتصال در DB (چندمستأجری)."""
+    static_secret = (settings.api.webhook_secret or "").strip()
+    if static_secret and secret == static_secret:
+        return SYSTEM_TENANT_ID
+    found = await store.find_connection_by_webhook_secret(pool, secret)
+    if found is None:
+        return None
+    tenant_id, conn_channel = found
+    if conn_channel is not channel:  # رازِ بات دیگری در مسیر بات دیگر؟
+        return None
+    return tenant_id
+
+
+async def _parse_update(request: Request) -> dict[str, Any]:
+    try:
+        data = await request.json()
+    except Exception:  # noqa: BLE001 — بدنهٔ خراب فقط نادیده گرفته می‌شود
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _extract_chat_and_text(update: dict[str, Any]) -> tuple[str | None, str | None]:
+    """Update تلگرام‌مانند: {message: {chat: {id}, text}} (ساختار بله همین است)."""
+    message = update.get("message") or update.get("edited_message") or {}
+    if not isinstance(message, dict):
+        return None, None
+    chat = message.get("chat") or {}
+    chat_id = chat.get("id") if isinstance(chat, dict) else None
+    text = message.get("text")
+    if chat_id is None:
+        return None, None
+    return str(chat_id), text if isinstance(text, str) else None
+
+
+def _extract_ref_code(text: str) -> str | None:
+    """``/start SH-1A2B3C4D`` → ``SH-1A2B3C4D`` (payload لینک استارت)."""
+    for prefix in _REF_PREFIXES:
+        if text.startswith(prefix):
+            payload = text[len(prefix):].strip().split()[0] if text[len(prefix):].strip() else ""
+            return payload.upper() or None
+    return None
+
+
+async def _bind_start(
+    pool: Any,
+    tenant_id: str,
+    channel: Channel,
+    chat_id: str,
+    ref_code: str | None,
+) -> bool:
+    """ثبت chat_id به‌عنوان مخاطبِ باتِ همان مشتری + ردپای STARTED.
+
+    خروجی: True یعنی با ref_code موفق به «مشتری CRM» گره خورد.
+    """
+    identity = ""
+    origin_contact_id: str | None = None
+    if ref_code:
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                SELECT c.id AS contact_id, c.crm_identity_id, s.tenant_id AS item_tenant
+                FROM send_target_items s
+                JOIN send_request_targets t ON t.id = s.target_id
+                JOIN customer_messenger_contacts c ON c.id = t.contact_id
+                WHERE s.ref_code = $1
+                LIMIT 1
+                """,
+                ref_code,
+            )
+        # ref_code فقط در همان مستأجر معتبر است (نشت بین مستأجران ممنوع)
+        if row is not None and str(row["item_tenant"]) == tenant_id:
+            identity = (row["crm_identity_id"] or "").strip()
+            origin_contact_id = str(row["contact_id"])
+
+    bot_contact_id = await outbox.register_contact(
+        pool,
+        crm_identity_id=identity,
+        platform=channel,
+        handle=chat_id,
+        handle_type="chat_id",
+        source="bot_start_event",
+        verify=True,
+        tenant_id=tenant_id,
+    )
+    # STARTED = رضایت فعال + started_at → کمپین‌های بعدی این chat را از بات می‌گیرند
+    await outbox.record_consent(
+        pool, bot_contact_id, ConsentEventType.STARTED, source="webhook_start"
+    )
+
+    if origin_contact_id:
+        # مخاطب مبدأ (مثلاً شماره‌موس سفیر) هم استارت‌شده علامت می‌خورد تا
+        # پیام‌های بعدی به همان شماره، دیگر لینک استارت تکراری نگیرند.
+        await outbox.record_consent(
+            pool, origin_contact_id, ConsentEventType.STARTED, source="webhook_start"
+        )
+    return bool(identity)
+
+
+async def _send_welcome(
+    pool: Any,
+    settings: Settings,
+    tenant_id: str,
+    channel: Channel,
+    chat_id: str,
+    bound: bool,
+) -> None:
+    """پیام خوش‌آمد best-effort — خطای ارسال هرگز پاسخ وب‌هوک را نمی‌شکند."""
+    from sales_hub_messaging.tenancy.adapters import build_adapter
+
+    try:
+        config = await store.get_connection_config(pool, tenant_id, channel)
+        adapter = build_adapter(channel, config or {}, settings)
+        try:
+            await adapter.send_text(chat_id, WELCOME_BOUND if bound else WELCOME_PLAIN)
+        finally:
+            await adapter.close()
+    except Exception:  # خوش‌آمد اختیاری است — پاسخ وب‌هوک نمی‌شکند
+        logger.warning("ارسال پیام خوش‌آمد ناموفق بود (chat_id=%s)", chat_id, exc_info=True)
