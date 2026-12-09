@@ -8,6 +8,7 @@ from enum import StrEnum
 class Channel(StrEnum):
     BALE = "bale"                # Bot API (chat_id) — معمولی یا کسب‌وکاری
     BALE_SAFIR = "bale_safir"    # سرویس سفیر بله — ارسال با شماره موبایل (request_id رسمی)
+    SMSIR = "smsir"              # پیامک واقعی GSM — پنل SMS.ir شرکت IPeCompany
     EITAA = "eitaa"
     RUBIKA = "rubika"
     TELEGRAM_BOT = "telegram_bot"

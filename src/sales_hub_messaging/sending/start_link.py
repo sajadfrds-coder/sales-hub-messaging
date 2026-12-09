@@ -37,7 +37,8 @@ def build_start_link(platform: Channel, bot_username: str, ref_code: str | None 
     payload = (ref_code or "").strip()
     if platform is Channel.TELEGRAM_BOT or platform is Channel.TELEGRAM_USER:
         base = f"https://t.me/{bot}"
-    elif platform in (Channel.BALE, Channel.BALE_SAFIR):
+    elif platform in (Channel.BALE, Channel.BALE_SAFIR, Channel.SMSIR):
+        # smsir: پیامک واقعی است ولی مقصدِ لینک، ربات بله است
         base = f"https://ble.ir/{bot}"
     elif platform is Channel.EITAA:
         base = f"https://eitaa.com/{bot}"
@@ -45,7 +46,9 @@ def build_start_link(platform: Channel, bot_username: str, ref_code: str | None 
         base = f"https://rubika.ir/{bot}"
     else:  # pragma: no cover — کانال جدید
         raise ValueError(f"برای کانال {platform} لینک استارت تعریف نشده است.")
-    if payload and platform in (Channel.BALE, Channel.BALE_SAFIR, Channel.TELEGRAM_BOT):
+    if payload and platform in (
+        Channel.BALE, Channel.BALE_SAFIR, Channel.SMSIR, Channel.TELEGRAM_BOT
+    ):
         return f"{base}?start={payload}"
     return base
 
