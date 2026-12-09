@@ -8,6 +8,8 @@
     python -m sales_hub_messaging probe --channel bale --to 123456 --text "تست"
     python -m sales_hub_messaging probe --channel telegram_bot --to 111 --file doc.pdf
     python -m sales_hub_messaging reconcile --ref SH-1A2B3C4D --to 98912xxxxxxx
+    python -m sales_hub_messaging campaign --message "کاتالوگ جدید" --file catalog.pdf \
+        --mode auto --auto-consent --dry-run
 """
 
 from __future__ import annotations
@@ -109,6 +111,72 @@ async def _cmd_reaper(_args: argparse.Namespace) -> None:
             await asyncio.sleep(30)
     except KeyboardInterrupt:
         pass
+    finally:
+        await pool.close()
+
+
+async def _cmd_campaign(args: argparse.Namespace) -> None:
+    """کمپین هوشمند: ارسال به مخاطبین CRM با انتخاب خودکار کانال هر مخاطب.
+
+    مسیریابی --mode auto: مخاطبی که بات را استارت کرده از بات می‌گیرد؛
+    بقیه پیامک به شماره‌شان + لینک استارت ربات می‌گیرند (با bale_safir فایل
+    هم می‌رود؛ smsir پیامک واقعی فقط-متن است).
+    """
+    import shutil
+    import uuid as _uuid
+
+    import sales_hub_messaging.db as db_mod
+    from sales_hub_messaging import security as _security
+    from sales_hub_messaging.domain.enums import Channel, RoutingMode
+    from sales_hub_messaging.sending import campaign, outbox
+    from sales_hub_messaging.tenancy.store import SYSTEM_TENANT_ID
+
+    settings = Settings()
+    _security.init(settings.security.master_key)
+    pool = await db_mod.create_pool(settings.database.url)
+    try:
+        root = Path(settings.storage.root)
+        files: list[outbox.FileIn] = []
+        for raw in args.files or []:
+            src_path = Path(raw).expanduser().resolve()
+            if not src_path.is_file():
+                print(f"فایل یافت نشد: {src_path}", file=sys.stderr)
+                sys.exit(2)
+            dest_dir = root / "campaign" / datetime.now(UTC).strftime("%Y-%m")
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            dest = dest_dir / f"{_uuid.uuid4().hex}-{src_path.name}"
+            shutil.copy2(src_path, dest)
+            files.append(
+                outbox.FileIn(
+                    document_version_id=f"cli:{_uuid.uuid4().hex}",
+                    storage_key=str(dest.relative_to(root)),
+                    file_name=src_path.name,
+                    size_bytes=dest.stat().st_size,
+                )
+            )
+        spec = campaign.CampaignSpec(
+            message_text=args.message or "",
+            files=files,
+            mode=RoutingMode(args.mode),
+            bot_channel=Channel(args.bot_channel),
+            sms_channel=Channel(args.sms_channel),
+            q=args.q or "",
+            limit=args.limit,
+            auto_consent=args.auto_consent,
+            dry_run=args.dry_run,
+            created_by="cli",
+        )
+        if not files and not spec.message_text:
+            print("حداقل یک --file یا --message الزامی است.", file=sys.stderr)
+            sys.exit(2)
+        idem = args.idempotency_key or f"cli:{_uuid.uuid4().hex}"
+        result = await campaign.create_campaign(
+            pool,
+            tenant_id=args.tenant or SYSTEM_TENANT_ID,
+            idempotency_key=idem,
+            spec=spec,
+        )
+        print(json.dumps(result, ensure_ascii=False, default=str))
     finally:
         await pool.close()
 
@@ -226,6 +294,41 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--ref", required=True, help="کد پیگیری مثل SH-1A2B3C4D")
     p.add_argument("--to", required=True, help="phone یا peer مقصد")
     p.set_defaults(func=_cmd_reconcile)
+
+    p = sub.add_parser(
+        "campaign",
+        help="کمپین هوشمند: ارسال به مخاطبین CRM با انتخاب خودکار کانال",
+    )
+    p.add_argument("--message", default="", help="متن پیام (زیرنویس اولین فایل)")
+    p.add_argument(
+        "--file", action="append", dest="files", help="PDF پیوست (تکرارپذیر)"
+    )
+    p.add_argument(
+        "--mode",
+        default="auto",
+        choices=["auto", "bot_only", "sms_only"],
+        help="auto=باتِ استارت‌شده وگرنه پیامک؛ bot_only=فقط استارت‌کرده‌ها؛ "
+        "sms_only=همه با پیامک",
+    )
+    p.add_argument("--bot-channel", default="bale", help="کانال بات (پیش‌فرض bale)")
+    p.add_argument(
+        "--sms-channel",
+        default="bale_safir",
+        help="کانال پیامک (پیش‌فرض bale_safir؛ smsir=پیامک واقعی فقط-متن)",
+    )
+    p.add_argument("--q", default="", help="فیلتر نام/شماره/کد مشتری در مخاطبین CRM")
+    p.add_argument("--limit", type=int, default=2000, help="سقف مخاطبان کمپین")
+    p.add_argument(
+        "--auto-consent",
+        action="store_true",
+        help="رضایت مخاطبین سینک‌شدهٔ CRM را GRANTED ثبت کن (تصمیم صریح شما)",
+    )
+    p.add_argument(
+        "--dry-run", action="store_true", help="فقط آمار؛ هیچ ارسال/ثبتی انجام نشود"
+    )
+    p.add_argument("--tenant", default=None, help="شناسهٔ مستأجر (پیش‌فرض: system)")
+    p.add_argument("--idempotency-key", default=None, help="کلید idempotency کمپین")
+    p.set_defaults(func=_cmd_campaign)
 
     return parser
 
