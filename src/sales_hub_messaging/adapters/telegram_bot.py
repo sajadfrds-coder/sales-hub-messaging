@@ -72,6 +72,22 @@ class TelegramBotAdapter(MessagingAdapter, BaseHttpAdapter):
                 raise _to_tg_error(exc) from exc
         return self._result(body)
 
+    async def set_webhook(self, url: str) -> tuple[bool, str]:
+        """ثبت Webhook برای دریافت /start ربات (استارتِ لینک پیامکی)."""
+        try:
+            body = await self._post("setWebhook", json={"url": url})
+        except _HttpError as exc:
+            return False, f"خطای HTTP {exc.status_code}: {exc}"
+        ok = bool(body.get("ok"))
+        return ok, str(body.get("description") or "ثبت شد")
+
+    async def delete_webhook(self) -> tuple[bool, str]:
+        try:
+            body = await self._post("deleteWebhook")
+        except _HttpError as exc:
+            return False, f"خطای HTTP {exc.status_code}: {exc}"
+        return bool(body.get("ok")), "deleteWebhook تلگرام اجرا شد"
+
     async def health_check(self) -> bool:
         try:
             body = await self._post("getMe")

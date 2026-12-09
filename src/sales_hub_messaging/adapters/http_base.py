@@ -61,6 +61,35 @@ class BaseHttpAdapter:
     async def close(self) -> None:
         await self._client.aclose()
 
+    async def _get(
+        self, path: str, *, params: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """GET با همان نقشهٔ خطای ``_post`` (اتصال→موقت، 429/5xx→موقت، ۴xx→_HttpError)."""
+        try:
+            response = await self._client.get(path, params=params)
+        except httpx.ConnectTimeout as exc:
+            raise TransientSendError("connect_timeout", str(exc)) from exc
+        except httpx.ConnectError as exc:
+            raise TransientSendError("connect_error", str(exc)) from exc
+        except httpx.PoolTimeout as exc:
+            raise TransientSendError("pool_timeout", str(exc)) from exc
+        except (httpx.ReadTimeout, httpx.WriteTimeout) as exc:
+            raise UnknownSendError("read_timeout", str(exc)) from exc
+        except httpx.TransportError as exc:
+            raise UnknownSendError("transport_error", str(exc)) from exc
+
+        if response.status_code == 429:
+            raise TransientSendError(
+                "rate_limited", "429 از سرویس‌دهنده", detail={"body": _safe_body(response)}
+            )
+        if response.status_code >= 500:
+            raise TransientSendError(
+                f"http_{response.status_code}", detail={"body": _safe_body(response)}
+            )
+        if response.status_code >= 400:
+            raise _HttpError(response.status_code, _safe_body(response))
+        return _parse_json(response)
+
     async def _post(
         self,
         path: str,
