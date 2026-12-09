@@ -328,6 +328,62 @@ async def get_bot_username(pool: asyncpg.Pool, tenant_id: str, platform: Channel
     return (value or "").strip() or None
 
 
+async def set_webhook_secret(
+    pool: asyncpg.Pool, tenant_id: str, platform: Channel
+) -> tuple[str, str]:
+    """ساخت/بازگرداندن راز یکتای وب‌هوک اتصال (idempotent).
+
+    راز در URL وب‌هوک می‌نشیند (``/api/v1/webhooks/{platform}/{secret}``)؛
+    اگر قبلاً ساخته شده باشد همان برگردانده می‌شود تا URL پایدار بماند.
+    """
+    async with pool.acquire() as conn:
+        existing = await conn.fetchval(
+            "SELECT webhook_secret FROM messenger_connections "
+            "WHERE tenant_id=$1 AND platform=$2 AND status <> 'DISABLED' "
+            "AND webhook_secret <> ''",
+            tenant_id,
+            platform.value,
+        )
+        if existing:
+            return str(existing), platform.value
+        secret = "whk_" + secrets.token_urlsafe(24)
+        # یکتایی راز تضمین‌شده است (ایندکس partial)؛ برخورد تقریباً ناممکن،
+        # ولی در صورت برخورد، یک بار تکرار می‌کنیم.
+        row = await conn.fetchrow(
+            """
+            UPDATE messenger_connections
+            SET webhook_secret=$3, updated_at=now()
+            WHERE tenant_id=$1 AND platform=$2 AND status <> 'DISABLED'
+            RETURNING webhook_secret
+            """,
+            tenant_id,
+            platform.value,
+            secret,
+        )
+        if row is None:
+            raise ConnectionNotFound(
+                f"اتصال فعالی برای {platform.value} در این مستأجر ثبت نشده است."
+            )
+        return str(row["webhook_secret"]), platform.value
+
+
+async def find_connection_by_webhook_secret(
+    pool: asyncpg.Pool, secret: str
+) -> tuple[str, Channel] | None:
+    """شناسایی (مستأجر، کانال) از راز مسیر وب‌هوک — None یعنی نامعتبر."""
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            SELECT tenant_id, platform FROM messenger_connections
+            WHERE webhook_secret=$1 AND status <> 'DISABLED'
+            """,
+            secret,
+        )
+    if row is None:
+        return None
+    return str(row["tenant_id"]), Channel(row["platform"])
+
+
 async def disable_connection(pool: asyncpg.Pool, tenant_id: str, platform: Channel) -> None:
     async with pool.acquire() as conn:
         result = await conn.execute(
