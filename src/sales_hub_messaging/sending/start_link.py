@@ -74,11 +74,18 @@ def needs_start_link(item: Any) -> bool:
 
     آیتم‌های claim شده ``contact_started_at`` دارند؛ None یعنی کاربر هنوز
     ربات را استارت نکرده است. (asyncpg.Record و dict هر دو پشتیبانی می‌شوند.)
+
+    ``is_first_item`` (خروجی claim_due_items): لینک استارت فقط روی «اولین
+    پیامِ همان مقصد» الصاق می‌شود — نه روی هر فایل؛ وگرنه کمپینی با ۵ فایل،
+    ۵ بار پشت‌سرهم لینک استارت برای یک گیرنده می‌فرستد (رفع اسپم).
+    نبود کلید = رفتار پیشین (الصاق) تا فراخواننده‌های قدیمی نشکنند.
     """
     if hasattr(item, "get"):  # dict
         value = item.get("contact_started_at")
+        first = item.get("is_first_item", True)
     elif "contact_started_at" in item:  # asyncpg.Record
         value = item["contact_started_at"]
+        first = item.get("is_first_item", True)
     else:  # نبود ستون (استقرار بدون migration 003) — لینک الصاق نمی‌شود
         return False
-    return value is None
+    return value is None and bool(first)

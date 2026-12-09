@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import secrets
+import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -153,6 +154,10 @@ async def create_send_request(
 ) -> tuple[str, bool]:
     """ایجاد درخواست + آیتم‌های صف در یک تراکنش.
 
+    اگر ``files`` خالی باشد و ``message_text`` داشته باشیم، برای هر مقصد یک
+    آیتم متنی (kind='text') ساخته می‌شود — پیامِ «فقط متن» (مثلاً دعوت به
+    استارت ربات در کمپین‌های بدون فایل).
+
     idempotent: اگر کلید تکراری باشد، شناسهٔ درخواست موجود برگردانده می‌شود
     و هیچ ردیف جدیدی ساخته نمی‌شود (FR-028 / AT-09).
 
@@ -186,6 +191,17 @@ async def create_send_request(
             return existing["id"], False
 
         request_id: str = inserted["id"]
+
+        # کمپین فقط-متن: بدون فایل، یک آیتم متنی synthesized می‌شود.
+        if not files:
+            files = [
+                FileIn(
+                    document_version_id=f"text:{uuid.uuid4().hex}",
+                    storage_key="",
+                    file_name="",
+                    size_bytes=0,
+                )
+            ]
 
         # اعتبارسنجی مقصدها: مالکیت مستأجر + هویت + verified + رضایت فعال
         # (FR-021) — مقصد متعلق به مستأجر دیگر از دید این مستأجر «یافت‌نشده»
@@ -251,13 +267,15 @@ async def create_send_request(
                     if seq == 1
                     else f"بخش {seq} از {len(files)} — {file.file_name}\n(کد پیگیری: {ref})"
                 )
+                # آیتم بدون storage_key = پیام متنی synthesized (کمپین فقط-متن)
+                item_kind = "text" if not file.storage_key else "document"
                 await conn.execute(
                     """
                         INSERT INTO send_target_items
                             (request_id, target_id, request_item_id, platform, kind,
                              caption, file_name, storage_key, size_bytes, ref_code,
                              status, tenant_id)
-                        SELECT $1, $2, i.id, $3, 'document', $4, $5, $6, $7, $8,
+                        SELECT $1, $2, i.id, $3, $12, $4, $5, $6, $7, $8,
                                $9, $10
                         FROM send_request_items i
                         WHERE i.request_id = $1 AND i.document_version_id = $11
@@ -274,6 +292,7 @@ async def create_send_request(
                     ItemStatus.PENDING.value,
                     tenant_id,
                     file.document_version_id,
+                    item_kind,
                 )
         return request_id, True
 
@@ -334,7 +353,11 @@ async def claim_due_items(
                           sti.kind, sti.caption, sti.file_name, sti.storage_key,
                           sti.size_bytes, sti.ref_code, sti.attempt_count,
                           sti.tenant_id, c.handle_encrypted,
-                          c.started_at AS contact_started_at
+                          c.started_at AS contact_started_at,
+                          NOT EXISTS (
+                              SELECT 1 FROM send_target_items x
+                              WHERE x.target_id = sti.target_id AND x.id < sti.id
+                          ) AS is_first_item
                 """,
                 platforms,
                 worker_id,
@@ -458,14 +481,21 @@ async def _maybe_create_crm_sync(conn: asyncpg.Connection, target_id: str) -> No
     info = await conn.fetchrow(
         """
         SELECT t.id AS target_id, t.platform, r.id AS request_id,
-               r.idempotency_key, r.crm_identity_id, r.crm_opportunity_id,
-               r.message_text, r.created_by, r.tenant_id
+               r.idempotency_key, r.crm_identity_id AS request_identity,
+               c.crm_identity_id AS contact_identity,
+               r.crm_opportunity_id, r.message_text, r.created_by, r.tenant_id
         FROM send_request_targets t
         JOIN send_requests r ON r.id = t.request_id
+        JOIN customer_messenger_contacts c ON c.id = t.contact_id
         WHERE t.id = $1
         """,
         target_id,
     )
+    # ⭐ هویتِ «همان مشتریِ مقصد» ملاک ثبت سابقه است — نه هویت درخواست.
+    # در کمپین‌ها request.crm_identity_id فقط صاحب/سازندهٔ کمپین است؛ اگر همان
+    # مقدار قدیمی روی همهٔ مقاصد اعمال می‌شد، سابقهٔ همهٔ مشتریان کمپین به
+    # پروندهٔ یک نفر می‌رفت. fallback فقط وقتی است که مخاطب هویتی ندارد.
+    crm_identity_id = (info["contact_identity"] or info["request_identity"] or "").strip()
     items = await conn.fetch(
         """
         SELECT file_name, ref_code, status, external_message_id, size_bytes
@@ -509,7 +539,7 @@ async def _maybe_create_crm_sync(conn: asyncpg.Connection, target_id: str) -> No
         "event": "send_target_result",
         "generated_at": datetime.now(UTC).isoformat(),
         "tenant_id": str(info["tenant_id"]),
-        "crm_identity_id": info["crm_identity_id"],
+        "crm_identity_id": crm_identity_id,
         "crm_opportunity_id": info["crm_opportunity_id"],
         "platform": info["platform"],
         "message_text": info["message_text"],
@@ -527,7 +557,10 @@ async def _maybe_create_crm_sync(conn: asyncpg.Connection, target_id: str) -> No
             for i in items
         ],
     }
-    marker = f"SH:{target_id[:8]}"
+    # ⚠️ target_id از fetchval به‌صورت uuid.UUID می‌آید (asyncpg)؛ str() لازم است
+    # — باگ تاریخی: اسلایس مستقیم UUID با TypeError کل تراکنش finalize را
+    # برمی‌گرداند و آیتم در SENDING می‌ماند (reaper آن را UNKNOWN می‌کند).
+    marker = f"SH:{str(target_id)[:8]}"
     await conn.execute(
         """
         INSERT INTO crm_activity_sync
@@ -537,7 +570,7 @@ async def _maybe_create_crm_sync(conn: asyncpg.Connection, target_id: str) -> No
         """,
         target_id,
         f"target:{target_id}",
-        info["crm_identity_id"],
+        crm_identity_id,
         json.dumps({"marker": marker, **payload}, ensure_ascii=False),
         info["tenant_id"],
     )

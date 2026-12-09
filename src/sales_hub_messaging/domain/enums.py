@@ -66,6 +66,22 @@ class ConsentEventType(StrEnum):
     BLOCKED = "BLOCKED"
 
 
+class RoutingMode(StrEnum):
+    """سیاست انتخاب کانال در کمپین هوشمند (ارسال به مخاطبین CRM).
+
+    AUTO      → اگر مخاطب بات را استارت کرده (started_at ثبت‌شده و رضایت فعال)
+                از «بات» بفرست؛ در غیر این صورت پیامک (سفیر بله) به شماره‌اش
+                همراه لینک استارت ربات — کاربر با یک کلیک بات را استارت می‌کند
+                و ارسال‌های بعدی خودکار از مسیر بات می‌رود (FR-040).
+    BOT_ONLY  → فقط مخاطبینی که بات را استارت کرده‌اند (بدون پیامک).
+    SMS_ONLY  → همه از مسیر پیامک/شماره‌محور (سفیر بله).
+    """
+
+    AUTO = "auto"
+    BOT_ONLY = "bot_only"
+    SMS_ONLY = "sms_only"
+
+
 class RequestStatus(StrEnum):
     DRAFT = "DRAFT"
     QUEUED = "QUEUED"
