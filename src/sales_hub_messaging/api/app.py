@@ -17,9 +17,10 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Response, status
 
 from sales_hub_messaging import __version__, security
 from sales_hub_messaging.api.onboarding import build_onboarding_router
+from sales_hub_messaging.api.webhooks import build_webhook_router
 from sales_hub_messaging.config import Settings
 from sales_hub_messaging.domain.enums import Channel, ConsentEventType
-from sales_hub_messaging.sending import outbox
+from sales_hub_messaging.sending import campaign, outbox
 from sales_hub_messaging.tenancy.store import SYSTEM_TENANT_ID, TenantNotFound, authenticate_api_key
 
 logger = logging.getLogger(__name__)
@@ -96,6 +97,10 @@ def build_app(settings: Settings | None = None) -> FastAPI:
 
     # Onboarding خودخدمت مستأجران (فاز R&D) — /api/v1/tenants و /api/v1/me/*
     app.include_router(build_onboarding_router(_LazyPool(app), settings, require_token))
+
+    # وب‌هوک استارت ربات (بدون توکن — راز یکتا در مسیر است):
+    # POST /api/v1/webhooks/{platform}/{secret}
+    app.include_router(build_webhook_router(_LazyPool(app), settings))
 
     # ------------------------------------------------------------------ health
 
@@ -183,8 +188,8 @@ def build_app(settings: Settings | None = None) -> FastAPI:
         except (KeyError, ValueError) as exc:
             raise HTTPException(422, f"بدنهٔ درخواست نامعتبر: {exc}") from exc
 
-        if not files:
-            raise HTTPException(422, "حداقل یک فایل الزامی است (MVP فقط PDF)")
+        if not files and not (body.get("message_text") or "").strip():
+            raise HTTPException(422, "حداقل یک فایل یا متن پیام الزامی است")
         if not targets:
             raise HTTPException(422, "حداقل یک مقصد الزامی است")
 
@@ -218,6 +223,48 @@ def build_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/v1/send-requests/{request_id}", tags=["sending"])
     async def get_request(request_id: str, _: None = Depends(require_token)) -> dict[str, Any]:
         return await _view_or_404(app, request_id)
+
+    # ----------------------------------------------------------- campaigns
+
+    @app.post("/api/v1/campaigns", status_code=202, tags=["campaigns"])
+    async def create_campaign(
+        body: dict[str, Any],
+        response: Response,
+        idempotency_key: str = Header(alias="Idempotency-Key"),
+        requester: Requester = Depends(require_requester),
+    ) -> dict[str, Any]:
+        """کمپین هوشمند: ارسال به همهٔ مخاطبین CRMِ دارای شماره، با انتخاب
+        خودکار کانال هر مخاطب — باتِ استارت‌شده، یا پیامکِ همراه لینک استارت.
+        """
+        # مدیر می‌تواند به‌جای مستأجر خاصی عمل کند؛ مستأجر فقط «خودش».
+        tenant_id = (
+            str(body.get("tenant_id") or requester.tenant_id)
+            if requester.admin
+            else requester.tenant_id
+        )
+        try:
+            spec = campaign.parse_campaign_body(body)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        scoped_key = (
+            idempotency_key if requester.admin else f"{requester.tenant_id}:{idempotency_key}"
+        )
+        try:
+            result = await campaign.create_campaign(
+                app.state.pool,
+                tenant_id=tenant_id,
+                idempotency_key=scoped_key,
+                spec=spec,
+            )
+        except outbox.InvalidTargetError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        if not result["created"]:
+            response.status_code = status.HTTP_200_OK
+        return result
+
+    @app.get("/api/v1/campaigns/example", tags=["campaigns"], include_in_schema=False)
+    async def campaign_example() -> dict[str, Any]:
+        return json.loads(_CAMPAIGN_EXAMPLE)
 
     @app.get("/api/v1/crm-sync/{target_id}", tags=["crm"])
     async def crm_sync_status(target_id: str, _: None = Depends(require_token)) -> dict[str, Any]:
@@ -258,10 +305,32 @@ async def _view_or_404(app: FastAPI, request_id: str) -> dict[str, Any]:
 def _default_handle_type(platform: Channel) -> str:
     return {
         Channel.BALE_SAFIR: "phone",      # سفیر بله: ارسال با شماره موبایل
+        Channel.SMSIR: "phone",           # پیامک واقعی SMS.ir
         Channel.RUBIKA: "user_guid",
         Channel.TELEGRAM_USER: "phone",
     }.get(platform, "chat_id")
 
+
+_CAMPAIGN_EXAMPLE = """
+{
+  "tenant_id": null,
+  "crm_identity_id": "",
+  "message_text": "سلام؛ کاتالوگ و مشخصات فنی جهت بررسی ارسال شد.",
+  "files": [
+    {"document_version_id": "v-uuid-1", "storage_key": "2026/12/uuid-1.pdf",
+     "file_name": "catalog.pdf", "size_bytes": 1048576}
+  ],
+  "audience": {"q": "", "limit": 2000, "crm_person_ids": []},
+  "routing": {"mode": "auto", "bot_platform": "bale", "sms_platform": "bale_safir"},
+  "auto_consent": true,
+  "dry_run": false,
+  "created_by": "operator-1"
+}
+
+routing.mode: auto (بات اگر استارت کرده، وگرنه پیامک) | bot_only | sms_only
+routing.sms_platform: bale_safir (فایل تا ۵۰۰MB داخل بله) | smsir (پیامک
+واقعی GSM — فقط-متن؛ برای شماره‌هایی که بله ندارند) | telegram_user
+"""
 
 _EXAMPLE = """
 {
