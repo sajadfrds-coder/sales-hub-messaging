@@ -13,8 +13,8 @@
          POST /api/v1/me/crm/contacts/sync      → اشخاص + شماره‌ها → crm_contacts
          GET  /api/v1/me/crm/contacts            → فهرست/جست‌وجو
          POST /api/v1/me/crm/contacts/register   → آمادهٔ ارسال (کانال‌های شماره‌محور)
-    ۵) مستأجر مشتریان/مقصدها و درخواست‌های ارسال خودش را ثبت می‌کند؛
-       سابقه در «CRM همان مستأجر» ثبت می‌شود.
+    ۵) مستأجر کمپین هوشمند خودش را اجرا می‌کند و سابقه در «CRM همان مستأجر»
+       ثبت می‌شود.
 
 امنیت:
 * کلید API فقط به‌صورت sha256 ذخیره می‌شود؛ plaintext فقط هنگام صدور.
@@ -27,14 +27,14 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from fastapi import APIRouter, Depends, Header, HTTPException, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Response, status
 
 from sales_hub_messaging.config import CrmSettings, Settings
 from sales_hub_messaging.crm.payamgostar import PayamgostarCrmGateway
 from sales_hub_messaging.crm_sync.contacts import ContactSyncService
 from sales_hub_messaging.domain.enums import Channel
 from sales_hub_messaging.domain.ports import CrmError
-from sales_hub_messaging.sending import outbox
+from sales_hub_messaging.sending import campaign, outbox
 from sales_hub_messaging.tenancy import store
 from sales_hub_messaging.tenancy.adapters import build_adapter
 from sales_hub_messaging.tenancy.crm import TenantCrmResolver
@@ -350,6 +350,99 @@ def build_onboarding_router(
             ),
         }
 
+    # -------------------------------- مستأجر: کمپین هوشمند (مسیریابی خودکار)
+
+    @router.post(
+        "/me/campaigns",
+        status_code=202,
+        summary=(
+            "کمپین هوشمند: ارسال به مخاطبین CRM من با انتخاب خودکار کانال "
+            "(بات اگر استارت کرده؛ وگرنه پیامک + لینک استارت)"
+        ),
+    )
+    async def create_my_campaign(
+        body: dict[str, Any],
+        response: Response,
+        idempotency_key: str = Header(alias="Idempotency-Key"),
+        tenant: Tenant = Depends(require_tenant),
+    ) -> dict[str, Any]:
+        try:
+            spec = campaign.parse_campaign_body(body)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        try:
+            result = await campaign.create_campaign(
+                pool,
+                tenant_id=tenant.id,
+                idempotency_key=f"{tenant.id}:{idempotency_key}",
+                spec=spec,
+            )
+        except outbox.InvalidTargetError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        if not result["created"]:
+            response.status_code = status.HTTP_200_OK
+        return result
+
+    # -------------------------------- مستأجر: وب‌هوک استارت ربات
+
+    @router.post(
+        "/me/connections/{platform}/webhook",
+        summary=(
+            "ساخت/بازگرداندن URL وب‌هوک استارت ربات من "
+            "(bale / telegram_bot) — با setWebhook زنده اگر public_base_url تنظیم شده باشد"
+        ),
+    )
+    async def setup_my_webhook(
+        platform: str, tenant: Tenant = Depends(require_tenant)
+    ) -> dict[str, Any]:
+        try:
+            channel = Channel(platform)
+        except ValueError as exc:
+            raise HTTPException(422, "platform نامعتبر است") from exc
+        if channel not in (Channel.BALE, Channel.TELEGRAM_BOT):
+            raise HTTPException(
+                422, "وب‌هوک استارت فقط برای کانال‌های bale و telegram_bot معنا دارد."
+            )
+        try:
+            secret, _ = await store.set_webhook_secret(pool, tenant.id, channel)
+        except store.ConnectionNotFound as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+        base = settings.api.public_base_url.rstrip("/")
+        url = (
+            f"{base}/api/v1/webhooks/{channel.value}/{secret}"
+            if settings.api.public_base_url
+            else None
+        )
+
+        registered = False
+        detail = (
+            "SHM_API__PUBLIC_BASE_URL تنظیم نشده؛ URL ساخته شد اما setWebhook "
+            "خودکار انجام نشد — آن را از BotFather/زیرساخت خودتان set کنید."
+        )
+        if url:
+            # setWebhook زنده با همان اعتبارنامهٔ اتصال
+            config = await store.get_connection_config(pool, tenant.id, channel)
+            if config:
+                try:
+                    adapter = build_adapter(channel, config, settings)
+                    try:
+                        registered, detail = await adapter.set_webhook(url)
+                    finally:
+                        await adapter.close()
+                except Exception as exc:  # noqa: BLE001
+                    detail = f"ساخت/تست آداپتور ناموفق بود: {exc}"
+        return {
+            "platform": channel.value,
+            "webhook_url": url or f"/api/v1/webhooks/{channel.value}/{secret}",
+            "registered": registered,
+            "detail": detail,
+            "note": (
+                "روی لینک استارت پیامک‌ها کلیک شود، /start با ref_code به این "
+                "URL می‌آید و chat_id کاربر خودکار به مشتری CRM متصل می‌شود."
+            ),
+        }
+
     # ------------------------------------- مستأجر: مشتریان و رضایت (scoped)
 
     @router.post(
@@ -414,6 +507,7 @@ async def _contact_belongs_to_tenant(pool: Any, tenant_id: str, contact_id: str)
 def _default_handle_type(platform: Channel) -> str:
     return {
         Channel.BALE_SAFIR: "phone",
+        Channel.SMSIR: "phone",
         Channel.RUBIKA: "user_guid",
         Channel.TELEGRAM_USER: "phone",
     }.get(platform, "chat_id")
