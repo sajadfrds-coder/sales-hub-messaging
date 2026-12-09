@@ -19,10 +19,11 @@
 |---|---|---|---|
 | **بله (Bot API)** | ❌ API عمومی ندارد | Bot API ([docs.bale.ai](https://docs.bale.ai)) — ساخت بات با [@BotFather](https://ble.ir/botfather) | ساختار تلگرام‌مانند؛ سقف فایل ۵۰MB؛ محدودیت نرخ API معمولی «تعاملی» است → برای اطلاع‌رسانی، **API کسب‌وکاری** `tapi.bale.ai/business/bot{TOKEN}` (⚠️ فایل فقط با `file_id` — bootstrap خودکار از لاین معمولی) |
 | **بله (سفیر)** ⭐ | — | **سرویس سفیر** ([docs.bale.ai/safir](https://docs.bale.ai/safir)) — `safir.bale.ai/api/v3` | ارسال سازمانی **با شماره موبایل** (بدون نیاز به start بات)؛ ⭐ idempotency رسمی با `request_id`؛ آپلود تا ۵۰۰MB؛ خطای 17 یعنی «مشتری بله ندارد»؛ خطای 20 یعنی «اعتبار کافی نیست» — مسیر پیشنهادی برای ارسال CRM |
+| **SMS.ir (پیامک واقعی)** | — | پنل SMS.ir شرکت [IPeCompany](https://github.com/IPeCompany) — `api.sms.ir/v1` (پکیج رسمی [SmsPanelV2.Python](https://github.com/IPeCompany/SmsPanelV2.Python)) | پیامک GSM به **هر شماره‌ای حتی بدون بله**؛ هدر `X-API-KEY`؛ فقط-متن (فایل ندارد → متن با لینک استارت ربات)؛ `verify` با `GET /v1/credit/` |
 | **ایتا** | ❌ | EitaaYar API ([مستند رسمی](https://github.com/eitaa/Documentation)) | ارسال فقط با «اجازهٔ کاربر» (Start/لینک مستقیم)؛ سیستم **اعتبار پیام** (۵۰هزار پیام رایگان اولیه)؛ شناسهٔ پیام باز نمی‌گردد |
 | **روبیکا** | ❌ | Bot API v3 ([rubika.ir/botapi](https://rubika.ir/botapi)) | `POST botapi.rubika.ir/v3/{token}/{method}`؛ ارسال فایل دومرحله‌ای `upload` → `sendMessage{file_inline}`؛ رویدادها با getUpdates/webhook |
 | **تلگرام (بات)** | — | [Bot API](https://core.telegram.org/bots/api) | پایدارترین مسیر؛ ~۳۰ پیام/ثانیه کل و ~۱ پیام/ثانیه به هر چت؛ سقف ۵۰MB؛ کاربر باید بات را start کرده باشد؛ **از سرور ایران نیاز به proxy دارد** |
-| **تلگرام (حساب شخصی)** | ✅ MTProto (رسمی/باز) | `api_id`/`api_hash` از [my.telegram.org](https://my.telegram.org) | فقط به‌صورت آداپتور ایزوله و با ریسک‌های ضداسپم (FloodWait/PeerFlood)؛ Telethon فعال است (مخزن GitHub آرشیو/مهاجرت‌یافته)؛ Pyrogram آرشیو شده → fork فعال kurigram |
+| **تلگرام (حساب شخصی)** | ✅ MTProto (رسمی/باز) | `api_id`/`api_hash` از y.telegram.org](https://my.telegram.org) | فقط به‌صورت آداپتور ایزوله و با ریسک‌های ضداسپم (FloodWait/PeerFlood)؛ Telethon فعال است (مخزن GitHub آرشیو/مهاجرت‌یافته)؛ Pyrogram آرشیو شده → fork فعال kurigram |
 
 **سیاست:** روش‌های غیررسمی (session scraping، شبیه‌ساز مرورگر، reverse-engineering)
 در طراحی ممنوع‌اند — تحلیل کامل ریسک در `docs/ARCHITECTURE.md`.
@@ -59,9 +60,8 @@
 pip install -e ".[api,crm]"
 pip install -e ".[telegram-user]"     # فقط اگر MTProto فعال است
 
-# ۲) دیتابیس (001 هسته + 002 چندمستأجری فاز R&D)
-psql "$SHM_DATABASE__URL" -f migrations/001_init.sql
-psql "$SHM_DATABASE__URL" -f migrations/002_multitenancy.sql
+# ۲) دیتابیس (001 هسته + 002 چندمستأجری + 003 CRM/سینک/لینک‌استارت + 004 کمپین/وب‌هوک + 005 smsir)
+for f in migrations/*.sql; do psql "$SHM_DATABASE__URL" -f "$f"; done
 
 # ۳) تنظیمات
 cp .env.example .env   # MASTER_KEY و INTERNAL_TOKEN را کامل کنید
@@ -100,7 +100,91 @@ curl -X POST http://localhost:8080/api/v1/send-requests \
 # پاسخ: 202 → {"created": true, "request_id": "...", "status": "QUEUED", ...}
 ```
 
-## ۵) نگاشت وضعیت‌ها (سند، بخش ۱۰.۳)
+## ۵) کمپین هوشمند — ارسال به همهٔ مخاطبین CRM با انتخاب خودکار کانال
+
+خواستهٔ اصلی محصول: «هر مخاطبی که در CRM ثبت شده و پرونده‌اش شماره تلفن دارد،
+پیام بگیرد — اگر بات را استارت کرده بود از ربات؛ اگر نه، پیام استارت و فایل
+خودکار به شماره‌اش پیامک شود.»
+
+### جریان کامل (حل مشکل کلد-استارت تا آخر)
+
+```
+سینک مخاطبین (Payamgostar → crm_contacts؛ شمارهٔ موبایل نرمال‌شده)
+   ↓
+کمپین (mode=auto) — برای هر مخاطب:
+   ├── بات را استارت کرده؟  → ارسال با Bot API (متن + فایل در چت بات)
+   └── استارت نکرده؟        → پیامک به شماره‌اش (انتخاب شما):
+        • sms_platform=bale_safir (پیش‌فرض): فایل تا ۵۰۰MB + زیرنویس
+          + لینک استارت (داخل شبکهٔ بله؛ فقط کاربران بله)
+        • sms_platform=smsir: پیامک واقعی GSM (پنل IPeCompany) فقط-متن
+          با لینک استارت (هر شماره‌ای، حتی بدون بله)
+   ↓
+لینک استارت فقط روی «اولین پیام» هر مخاطب: https://ble.ir/<bot>?start=<ref>
+   ↓
+کاربر روی لینک پیامک‌شده کلیک می‌کند → /start <ref_code> به بات می‌رسد
+   ↓
+وب‌هوک (POST /api/v1/webhooks/bale/<secret>) → chat_id خودکار به همان
+مشتری CRM متصل + ردپای STARTED + پیام خوش‌آمد
+   ↓
+کمپین‌های بعدی: مسیر همان مخاطب خودکار «بات» می‌شود (بدون هزینه پیامک)
+```
+
+### اجرای کمپین
+
+```bash
+# پیش‌نمایش بدون ارسال (dry-run):
+python -m sales_hub_messaging campaign --message "کاتالوگ جدید" \
+    --file catalog.pdf --mode auto --auto-consent --dry-run
+
+# اجرای واقعی (پیامکِ فایل‌دار سفیر بله):
+python -m sales_hub_messaging campaign --message "کاتالوگ جدید" \
+    --file catalog.pdf --mode auto --auto-consent
+
+# پیامک واقعی برای شماره‌های بدون بله (فقط-متن + لینک استارت):
+python -m sales_hub_messaging campaign --message "دعوت به دریافت کاتالوگ" \
+    --mode auto --sms-channel smsir --auto-consent
+# --mode auto | bot_only | sms_only
+```
+
+از API (مدیر پلتفرم یا خودِ مستأجر):
+
+```bash
+curl -X POST http://localhost:8080/api/v1/campaigns \
+  -H "Idempotency-Key: camp-2026-12-08-001" \
+  -H "X-Internal-Token: ..." -H "Content-Type: application/json" \
+  -d '{
+    "message_text": "سلام؛ کاتالوگ جهت بررسی ارسال شد.",
+    "files": [{"document_version_id": "v1", "storage_key": "2026/12/uuid.pdf",
+               "file_name": "catalog.pdf", "size_bytes": 1048576}],
+    "routing": {"mode": "auto", "bot_platform": "bale", "sms_platform": "bale_safir"},
+    "audience": {"q": "", "limit": 2000},
+    "auto_consent": true, "dry_run": false
+  }'
+# مستأجر خودش: POST /api/v1/me/campaigns (هدر X-API-Key)
+# پاسخ: {"created": true, "request_id": "...",
+#        "stats": {"via_bot": 12, "via_sms": 340, "skipped_no_phone": 9, ...}}
+```
+
+* `auto_consent: true` = تصمیم صریح شما برای ثبت رضایت مخاطبین سینک‌شدهٔ CRM
+  (بدون آن، مخاطب بدون رضایت ارسال نمی‌شود — سیاست رضایت سیستم دست‌نخورده است).
+* سابقهٔ هر مشتری در پیام‌گستر روی «پروندهٔ خودِ همان مشتری» ثبت می‌شود
+  (نه روی صاحب کمپین).
+* پیام بدون فایل هم مجاز است (کمپین فقط-متن؛ مثلاً دعوت به استارت).
+* `sms_platform=smsir` با فایل مجاز نیست (پیامک واقعی پیوست ندارد) — خطای
+  422 با راهنمای مسیر درست.
+
+### فعال‌سازی وب‌هوک استارت (یک‌بار)
+
+```bash
+# SHM_API__PUBLIC_BASE_URL=https://shm.mycompany.ir  در .env
+# سپس مستأجر:
+curl -X POST http://localhost:8080/api/v1/me/connections/bale/webhook \
+  -H "X-API-Key: ..."
+# → {"webhook_url": "https://.../api/v1/webhooks/bale/whk_...", "registered": true}
+# استقرار تک‌کاربره: SHM_API__WEBHOOK_SECRET=<راز> و همان مسیر وب‌هوک.
+```
+
+## ۶) نگاشت وضعیت‌ها (سند، بخش ۱۰.۳)
 
 | ردیف | وضعیت‌ها |
 |---|---|
@@ -108,7 +192,7 @@ curl -X POST http://localhost:8080/api/v1/send-requests \
 | `crm_activity_sync.status` | PENDING → SYNCING → SYNCED / FAILED / NEEDS_REVIEW |
 | کلاس خطا | `permanent` (بدون retry) · `transient` (retry با backoff) · `unknown` (بدون retry خودکار) |
 
-## ۶) ساختار پکیج
+## ۷) ساختار پکیج
 
 ```
 src/sales_hub_messaging/
@@ -120,9 +204,12 @@ src/sales_hub_messaging/
 ├── adapters/              پیاده‌سازی هر کانال (Bale×2/Eitaa/Rubika/TG Bot/TG User)
 │   ├── bale.py            Bot API بله (لاین معمولی/کسب‌وکاری + bootstrap فایل)
 │   ├── bale_safir.py      ⭐ سفیر بله — ارسال با شماره موبایل (request_id رسمی)
+│   ├── smsir.py            ⭐ پیامک واقعی GSM — پنل SMS.ir شرکت IPeCompany (github.com/IPeCompany)
 │   └── http_base.py       نقشهٔ خطا: 429/5xx/timeout → transient/unknown
 ├── sending/
 │   ├── outbox.py          صف + idempotency + claim + finalize + ساخت CRM sync
+│   ├── campaign.py        ⭐ کمپین هوشمند — مسیریابی خودکار (بات/پیامک) مخاطبین CRM
+│   ├── start_link.py      لینک استارت ربات (حل کلد-استارت؛ فقط اولین پیام هر مقصد)
 │   ├── worker.py          ارسال، pacing per (مستأجر, کانال)، backoff، تفکیک UNKNOWN
 │   └── reaper.py          worker_lost → UNKNOWN، consent_revoked → CANCELLED
 ├── crm/payamgostar.py     SaveBusinessNote (SOAP/zeep) + dedup + verify_connection
@@ -132,11 +219,12 @@ src/sales_hub_messaging/
 │   ├── adapters.py        TenantAdapterRegistry — آداپتور اختصاصی هر مستأجر
 │   └── crm.py             TenantCrmResolver — گیت‌وی SOAP هر مستأجر
 └── api/
-    ├── app.py             FastAPI داخلی (/api/v1)
-    └── onboarding.py      ⭐ self-service مستأجران (/tenants, /me/*)
+    ├── app.py             FastAPI داخلی (/api/v1 + /campaigns)
+    ├── onboarding.py      ⭐ self-service مستأجران (/tenants, /me/*, /me/campaigns)
+    └── webhooks.py        ⭐ وب‌هوک استارت ربات — اتصال خودکار chat_id به مشتری CRM
 ```
 
-## ۷) مراجع رسمی
+## ۸) مراجع رسمی
 
 - پیام‌گستر — پورتال وب‌سرویس: <https://developer.payamgostar.com/soap-docs/>
 - بله — مستندات Bot API: <https://docs.bale.ai> (فارسی) · BotFather: <https://ble.ir/botfather>
