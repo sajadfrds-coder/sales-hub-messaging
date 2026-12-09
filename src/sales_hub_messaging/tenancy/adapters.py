@@ -57,6 +57,14 @@ def build_adapter(
                 raise _missing("access_key و bot_id")
             return BaleSafirAdapter(s)
 
+        if platform is Channel.SMSIR:
+            from sales_hub_messaging.adapters.smsir import SmsIrAdapter
+
+            s = _overlay(defaults.smsir, config)
+            if not s.api_key or not s.line_number:
+                raise _missing("api_key و line_number")
+            return SmsIrAdapter(s)
+
         if platform is Channel.EITAA:
             from sales_hub_messaging.adapters.eitaa import EitaaAdapter
 

@@ -159,10 +159,37 @@ class CrmSettings(BaseModel):
     timeout_s: float = 30.0
 
 
+class SmsIrSettings(_StartLinkMixin):
+    """پیامک واقعی (GSM) از پنل SMS.ir شرکت IPeCompany — github.com/IPeCompany.
+
+    * احراز هویت: هدر ``X-API-KEY`` (کلید API از پنل: تنظیمات > توسعه‌دهندگان).
+    * ارسال: ``POST /v1/send/bulk/`` با ``{lineNumber, MessageText, Mobiles}``
+      (مطابق پکیج رسمی SmsPanelV2.Python).
+    * شماره‌ها به فرمت ``09XXXXXXXXX`` نرمال می‌شوند.
+    * ⚠️ پیامک واقعی پیوست فایل ندارد؛ کمپین با smsir فقط-متن است (متن می‌تواند
+      لینک استارت ربات را داشته باشد — فایل بعد از استارت در بله ارسال می‌شود).
+    * ``bot_username``: ربات بله‌ی همان مستأجر برای ساخت لینک استارت در متن.
+    """
+
+    api_key: str = ""
+    line_number: int = 0
+    base_url: str = "https://api.sms.ir"
+    proxy: str | None = None
+    min_interval_s: float = 1.0
+
+
 class ApiSettings(BaseModel):
     host: str = "0.0.0.0"
     port: int = 8080
     internal_token: str = ""  # هدر X-Internal-Token برای API داخلی
+    # آدرس عمومی این سرویس (HTTPS) برای ساخت URL وب‌هوک استارت ربات — مثال:
+    # https://shm.mycompany.ir  (خالی = URL وب‌هوک ساخته می‌شود اما setWebhook
+    # خودکار انجام نمی‌شود و باید دستی/از زیرساخت خودتان set شود)
+    public_base_url: str = ""
+    # راز مسیر وب‌هوک در «استقرار تک‌کاربره» (بدون tenant): آدرس می‌شود
+    # /api/v1/webhooks/{platform}/{webhook_secret} — در حالت چندمستأجری راز
+    # هر اتصال در DB ساخته می‌شود و این مقدار فقط برای مستأجر system است.
+    webhook_secret: str = ""
 
 
 class Settings(BaseSettings):
@@ -175,6 +202,7 @@ class Settings(BaseSettings):
     storage: StorageSettings = Field(default_factory=StorageSettings)
     bale: BaleSettings = Field(default_factory=BaleSettings)
     bale_safir: BaleSafirSettings = Field(default_factory=BaleSafirSettings)
+    smsir: SmsIrSettings = Field(default_factory=SmsIrSettings)
     eitaa: EitaaSettings = Field(default_factory=EitaaSettings)
     rubika: RubikaSettings = Field(default_factory=RubikaSettings)
     telegram_bot: TelegramBotSettings = Field(default_factory=TelegramBotSettings)
