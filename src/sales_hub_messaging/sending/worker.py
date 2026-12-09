@@ -336,6 +336,7 @@ class SendWorker:
         mapping = {
             Channel.BALE: s.bale.min_interval_s,
             Channel.BALE_SAFIR: s.bale_safir.min_interval_s,
+            Channel.SMSIR: s.smsir.min_interval_s,
             Channel.EITAA: s.eitaa.min_interval_s,
             Channel.RUBIKA: s.rubika.min_interval_s,
             Channel.TELEGRAM_BOT: s.telegram_bot.min_interval_s,
@@ -368,6 +369,8 @@ class SendWorker:
         mapping = {
             Channel.BALE: s.bale.bot_username,
             Channel.BALE_SAFIR: s.bale_safir.bot_username,
+            # پیامک واقعی: لینک استارت داخل متن، به «ربات بله» اشاره می‌کند
+            Channel.SMSIR: s.smsir.bot_username,
             Channel.EITAA: s.eitaa.bot_username,
             Channel.RUBIKA: s.rubika.bot_username,
             Channel.TELEGRAM_BOT: s.telegram_bot.bot_username,
