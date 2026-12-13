@@ -40,6 +40,7 @@ from sales_hub_messaging.domain.ports import (
     MessagingAdapter,
     PermanentSendError,
     TransientSendError,
+    UnknownSendError,
 )
 
 logger = logging.getLogger(__name__)
@@ -167,6 +168,11 @@ class BaleAdapter(MessagingAdapter, BaseHttpAdapter):
         return bool(body.get("ok")), "deleteWebhook بله اجرا شد"
 
     async def health_check(self) -> bool:
+        """بررسی سلامت با getMe — ایمن در shutdown.
+
+        رفع باگ: اگر client در shutdown بسته شده باشد، ``self._post``
+        ``RuntimeError``/``httpx`` می‌داد. اکنون فقط False برمی‌گرداند.
+        """
         try:
             body = await self._post("getMe")
         except Exception:  # noqa: BLE001 — هر خطایی یعنی کانال ناسالم است
@@ -247,12 +253,23 @@ class BaleAdapter(MessagingAdapter, BaseHttpAdapter):
 
     @staticmethod
     def _result(body: dict) -> AdapterResult:
-        """پاسخ موفق بله ساختار تلگرامی دارد: {ok, result:{message_id,...}}"""
+        """پاسخ موفق بله ساختار تلگرامی دارد: {ok, result:{message_id,...}}.
+
+        رفع باگ: نبود ``message_id`` در پاسخ ``ok:true`` غیرمنتظره است — پیام
+        ممکن است نرسیده باشد ولی آیتم بسته شود. اکنون UnknownSendError تا
+        reconcile انسانی مشخص شود (مثل Safir).
+        """
         if not body.get("ok"):
             raise _body_error(body)
         result = body.get("result") or {}
+        message_id = result.get("message_id")
+        if not message_id:
+            raise UnknownSendError(
+                "bale_no_message_id",
+                "پاسخ بله ok:true است ولی result.message_id ندارد؛ وضعیت ارسال مبهم است.",
+            )
         return AdapterResult(
-            external_message_id=str(result.get("message_id")) if result.get("message_id") else None,
+            external_message_id=str(message_id),
             sent_at=datetime.now(UTC),
             raw=_strip_chat(body),
         )
@@ -300,6 +317,9 @@ def _to_bale_error(exc: _HttpError) -> Exception:
         return TransientSendError(
             "bale_rate_limited", description, retry_after_s=_retry_after(body), detail=exc.detail
         )
+    if error_code == 408:
+        # 408 Request Timeout: موقت (سرور شلوغ/شبکه) — نه قطعی.
+        return TransientSendError(f"bale_{error_code}", description, detail=exc.detail)
     if isinstance(error_code, int) and error_code >= 500:
         # خطای سرور بله (InternalServerError و ۵xxهای مشابه) موقت است؛
         # کلاس‌بندی قبلی این شاخه به‌عنوان Permanent بود (باگ).
