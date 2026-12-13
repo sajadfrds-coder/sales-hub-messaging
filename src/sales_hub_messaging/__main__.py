@@ -46,8 +46,6 @@ async def _cmd_send_worker(args: argparse.Namespace) -> None:
     channels = [Channel(c) for c in (args.channels.split(",") if args.channels else [])] or None
     try:
         if args.multi_tenant:
-            # فاز R&D: هر مستأجر اعتبارنامه‌های خودش را در DB ثبت کرده؛
-            # آداپتورها تنباً و به تفکیک مستأگر ساخته می‌شوند.
             adapters: Any = TenantAdapterRegistry(pool, settings)
             await SendWorker(pool, adapters, settings).run_forever(
                 channels or list(Channel)
@@ -74,9 +72,6 @@ async def _cmd_crm_sync_worker(args: argparse.Namespace) -> None:
 
     settings = Settings()
     pool = await db_mod.create_pool(settings.database.url)
-    # legacy: gateway سراسری فقط وقتی پیکربندی شده؛ multi-tenant: هر مستأجر
-    # سرور پیام‌گستر خودش را دارد (fallback به gateway سراسری برای system).
-    # ⚠️ REST-first: base_url هم به‌تنهایی کافی است (نه فقط wsdl_url).
     gateway = (
         PayamgostarCrmGateway(settings.crm)
         if (settings.crm.base_url or settings.crm.wsdl_url)
@@ -99,14 +94,17 @@ async def _cmd_crm_sync_worker(args: argparse.Namespace) -> None:
 
 async def _cmd_reaper(_args: argparse.Namespace) -> None:
     import sales_hub_messaging.db as db_mod
-    from sales_hub_messaging.sending.reaper import sweep
+    from sales_hub_messaging.sending.reaper import sweep, sweep_crm_sync
 
     settings = Settings()
     pool = await db_mod.create_pool(settings.database.url)
     try:
         while True:
             result = await sweep(pool, settings.worker.sending_lease_s)
-            if result["unknown"] or result["cancelled"]:
+            stuck_crm = await sweep_crm_sync(pool, settings.worker.sending_lease_s)
+            if stuck_crm:
+                result["crm_stuck"] = stuck_crm
+            if result["unknown"] or result["cancelled"] or stuck_crm:
                 print(json.dumps(result, ensure_ascii=False))
             await asyncio.sleep(30)
     except KeyboardInterrupt:
@@ -116,12 +114,6 @@ async def _cmd_reaper(_args: argparse.Namespace) -> None:
 
 
 async def _cmd_campaign(args: argparse.Namespace) -> None:
-    """کمپین هوشمند: ارسال به مخاطبین CRM با انتخاب خودکار کانال هر مخاطب.
-
-    مسیریابی --mode auto: مخاطبی که بات را استارت کرده از بات می‌گیرد؛
-    بقیه پیامک به شماره‌شان + لینک استارت ربات می‌گیرند (با bale_safir فایل
-    هم می‌رود؛ smsir پیامک واقعی فقط-متن است).
-    """
     import shutil
     import uuid as _uuid
 
@@ -182,12 +174,6 @@ async def _cmd_campaign(args: argparse.Namespace) -> None:
 
 
 def _cmd_api(args: argparse.Namespace) -> None:
-    """اجرای API داخلی — تابع sync است؛ ``uvicorn.run`` خودش event loop می‌سازد.
-
-    ⚠️ این تابع نباید داخل ``asyncio.run`` اجرا شود (باگ تاریخی این پروژه):
-    ``uvicorn.run`` یک event loop جدید می‌سازد و اجرای آن داخل loopِ در حال
-    اجرا با ``RuntimeError: This event loop is already running`` شکست می‌خورد.
-    """
     import uvicorn
 
     from sales_hub_messaging.api.app import build_app
@@ -202,7 +188,6 @@ def _cmd_api(args: argparse.Namespace) -> None:
 
 
 async def _cmd_probe(args: argparse.Namespace) -> None:
-    """ارسال مستقیم به یک مقصد تستی — ابزار اصلی گام‌های POC."""
     from sales_hub_messaging.adapters import build_adapters
     from sales_hub_messaging.domain.enums import Channel
 
@@ -237,7 +222,6 @@ async def _cmd_probe(args: argparse.Namespace) -> None:
 
 
 async def _cmd_reconcile(args: argparse.Namespace) -> None:
-    """بررسی اینکه پیام حاوی کد پیگیری در چت مقصد ثبت شده است (MTProto)."""
     from sales_hub_messaging.adapters.telegram_user import TelegramUserAdapter
 
     settings = Settings()
@@ -337,8 +321,6 @@ def main(argv: list[str] | None = None) -> None:
     parser = build_parser()
     args = parser.parse_args(argv)
     _setup_logging(args.verbose)
-    # دستورهای sync (مثل ``api`` که خودش uvicorn.run و در نتیجه event loop
-    # می‌سازد) مستقیم اجرا می‌شوند؛ فقط coroutineها با asyncio.run.
     if asyncio.iscoroutinefunction(args.func):
         asyncio.run(args.func(args))
     else:
