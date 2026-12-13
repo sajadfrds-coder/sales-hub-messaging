@@ -21,3 +21,26 @@ async def sweep(pool: asyncpg.Pool, lease_s: int) -> dict[str, int]:
     if stuck or cancelled:
         logger.warning("reaper: unknown=%s cancelled=%s", stuck, cancelled)
     return {"unknown": stuck, "cancelled": cancelled}
+
+
+async def sweep_crm_sync(
+    pool: asyncpg.Pool, lease_s: int
+) -> int:
+    """جاروی صف CRM sync — ردیف‌های SYNCINGِ گیرکرده را به PENDING برمی‌گرداند.
+
+    این تابع به‌صورت دوره‌ای (مثلاً در کنار ``sweep``) باید صدا زده شود تا
+    اگر crm-sync-worker کرش کرد، ردیف‌ها برای همیشه در SYNCING نمانند.
+    """
+    async with pool.acquire() as conn:
+        result = await conn.execute(
+            """
+            UPDATE crm_activity_sync
+            SET status='PENDING', claimed_at=NULL, claimed_by=NULL,
+                last_error=COALESCE(last_error, 'worker_lost'),
+                updated_at=now()
+            WHERE status='SYNCING'
+              AND claimed_at < now() - ($1 || ' seconds')::interval
+            """,
+            lease_s,
+        )
+        return int(result.split()[-1])

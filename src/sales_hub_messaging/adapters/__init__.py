@@ -21,6 +21,7 @@ def build_adapters(settings: Settings) -> dict[Channel, MessagingAdapter]:
     from sales_hub_messaging.adapters.bale_safir import BaleSafirAdapter
     from sales_hub_messaging.adapters.eitaa import EitaaAdapter
     from sales_hub_messaging.adapters.rubika import RubikaAdapter
+    from sales_hub_messaging.adapters.smsir import SmsIrAdapter
     from sales_hub_messaging.adapters.telegram_bot import TelegramBotAdapter
 
     adapters: dict[Channel, MessagingAdapter] = {}
@@ -30,6 +31,9 @@ def build_adapters(settings: Settings) -> dict[Channel, MessagingAdapter]:
     if settings.bale_safir.access_key and settings.bale_safir.bot_id:
         # سفیر بله: ارسال سازمانی با شماره موبایل — docs.bale.ai/safir
         adapters[Channel.BALE_SAFIR] = BaleSafirAdapter(settings.bale_safir)
+    if settings.smsir.api_key and settings.smsir.line_number:
+        # پیامک واقعی GSM — پنل SMS.ir شرکت IPeCompany
+        adapters[Channel.SMSIR] = SmsIrAdapter(settings.smsir)
     if settings.eitaa.token:
         adapters[Channel.EITAA] = EitaaAdapter(settings.eitaa)
     if settings.rubika.token:
