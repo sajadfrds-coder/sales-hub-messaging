@@ -18,7 +18,7 @@ dependencies = [
 
 [project.optional-dependencies]
 api = ["fastapi>=0.111", "uvicorn[standard]>=0.30"]
-crm = ["zeep>=8.0"]
+crm = ["zeep>=4.0"]
 telegram-user = ["telethon>=1.36", "cryptg>=0.4"]
 dev = ["ruff>=0.4"]
 
