@@ -72,8 +72,16 @@ def normalize_phone(raw: str) -> str:
 
     ورودی‌های پذیرفتنی: ``09121234567``، ``+989121234567``، ``00989121234567``،
     ``989121234567``، ``9121234567``. هر چیز دیگر → ValueError → PermanentSendError.
+
+    رفع باگ: ارقام فارسی (۰۹۱۲…) و عربی (٠٩١٢…) هم پذیرفته می‌شوند — CRM
+    پیام‌گستر ممکن است شماره‌ها را با ارقام فارسی ذخیره کرده باشد.
     """
-    digits = re.sub(r"\D", "", str(raw))
+    # نرمال‌سازی ارقام فارسی/عربی به لاتین
+    persian_digits = "۰۱۲۳۴۵۶۷۸۹"
+    arabic_digits = "٠١٢٣٤٥٦٧٨٩"
+    trans = str.maketrans(persian_digits + arabic_digits, "0123456789" * 2)
+    text = str(raw).translate(trans)
+    digits = re.sub(r"\D", "", text)
     if digits.startswith("0098"):
         digits = "98" + digits[4:]
     elif digits.startswith("98") and len(digits) == 12:
@@ -85,7 +93,7 @@ def normalize_phone(raw: str) -> str:
     if not _PHONE_RE.fullmatch(digits):
         raise PermanentSendError(
             "safir_invalid_phone",
-            f"شمارهٔ موبایل «{raw}» به فرمت قابل قبول سفیر (98 + ۱۰ رقم) تبدیل نشد.",
+            f"شمارهٔ موبایل «{raw}» به فرمت قابل قبول سفیر (989 + ۹ رقم) تبدیل نشد.",
         )
     return digits
 
@@ -118,9 +126,14 @@ class BaleSafirAdapter(MessagingAdapter, BaseHttpAdapter):
         self, to: str, text: str, *, idempotency_key: str | None = None
     ) -> AdapterResult:
         phone = normalize_phone(to)
+        message: dict[str, Any] = {"text": text}
+        # سفیر هم parse_mode قبول می‌کند (ساختار تلگرام‌مانند) — لینک‌ها
+        # clickable شوند. فقط اگه متن HTML دارد.
+        if _looks_like_html(text):
+            message["parse_mode"] = "HTML"
         try:
             body = await self._send_message(
-                phone, {"text": text}, idempotency_key=idempotency_key
+                phone, message, idempotency_key=idempotency_key
             )
         except UnknownSendError as exc:
             raise _maybe_safe_replay(exc, idempotency_key) from exc
@@ -168,6 +181,8 @@ class BaleSafirAdapter(MessagingAdapter, BaseHttpAdapter):
         message: dict[str, Any] = {"file_id": file_id}
         if caption:
             message["text"] = caption
+            if _looks_like_html(caption):
+                message["parse_mode"] = "HTML"
         try:
             body = await self._send_message(phone, message, idempotency_key=idempotency_key)
         except UnknownSendError as exc:
@@ -194,6 +209,9 @@ class BaleSafirAdapter(MessagingAdapter, BaseHttpAdapter):
           * هر خطای دیگر ⇒ ناموفق با جزئیات.
         ⚠️ شمارهٔ قبلی ``989000000000`` ممکن بود به کاربر واقعی بله برسد
         (0990 پیش‌شمارهٔ موبایل واقعی است)؛ ``980000000000`` قطعاً InvalidPhone است.
+        رفع باگ: کد 17 (NotBaleUser) از لیست «معتبر» حذف شد — ``980000000000``
+        هرگز به کاربر بله نمی‌رسد، پس 17 نباید برگردد؛ اگه برگرداند یعنی
+        ساختار پاسخ غیرمنتظره است.
         """
         probe_body = {
             "bot_id": self._bot_id,
@@ -209,8 +227,12 @@ class BaleSafirAdapter(MessagingAdapter, BaseHttpAdapter):
             if exc.status_code in (401, 403):
                 return False, f"api-access-key نامعتبر است (HTTP {exc.status_code})"
             if error_data:
-                code = (error_data[0] if isinstance(error_data, list) else error_data).get("code")
-                if code in (4, 8, 17):
+                first = error_data[0] if isinstance(error_data, list) else error_data
+                code = first.get("code") if isinstance(first, dict) else None
+                # فقط 8 (InvalidPhone) و 4 (InvalidInput) یعنی اعتبارنامه معتبر است؛
+                # 17 (NotBaleUser) برای شمارهٔ غیرموبایل غیرمنتظره است و نباید معتبر
+                # محسوب شود.
+                if code in (4, 8):
                     return (
                         True,
                         "کلید سفیر معتبر است (به منطق سرویس رسید؛ شمارهٔ تستی با "
@@ -368,7 +390,7 @@ def _permanent_hint(code: int, description: str) -> str:
     if code == 20:
         return (
             "اعتبار حساب کسب‌وکار بله کافی نیست (سفیر/PaymentRequired)؛ از پنل "
-            f"پنل کسب‌وکار شارژ کنید: {description}"
+            f"کسب‌وکار شارژ کنید: {description}"
         )
     if code == 21:
         return (
@@ -376,3 +398,8 @@ def _permanent_hint(code: int, description: str) -> str:
             f"{description}"
         )
     return f"خطای قطعی سفیر ({code}): {description}"
+
+
+def _looks_like_html(text: str) -> bool:
+    """اگه متن شامل تگ‌های HTML معروف بله/سفیر است، parse_mode=HTML می‌فرستیم."""
+    return any(tag in text for tag in ("<b>", "<i>", "<a ", "<a>", "<code>", "<pre>"))
