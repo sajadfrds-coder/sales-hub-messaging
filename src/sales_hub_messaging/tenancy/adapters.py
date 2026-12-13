@@ -116,15 +116,26 @@ def _missing(fields: str) -> PermanentSendError:
 
 
 def _overlay(defaults: Any, config: dict[str, Any]) -> Any:
-    """merge: مقادیر مستأجر (truthy) برندهٔ پیش‌فرض‌های سراسری.
+    """merge: مقادیر مستأجر برندهٔ پیش‌فرض‌های سراسری.
 
-    کلیدهای ناشناخته نادیده گرفته می‌شوند (schema ثابت pydantic)؛ مقادیر
-    خالی/تهی مستأجر → همان پیش‌فرض (حذف توکن نباید base_url را بشکند).
+    قواعد:
+      * ``None`` یعنی «تنظیم نشده» → همان پیش‌فرض.
+      * رشتهٔ خالی ``"""`` یعنی «تنظیم نشده» → همان پیش‌فرض (توکن/proxy/base_url).
+      * سایر مقادیر falsy معتبر (``False``، ``0``) پذیرفته می‌شوند تا مستأجر
+        بتواند مثلاً ``business_mode=False`` یا ``min_interval_s=0`` را صریح
+        ارسال کند (رفع باگ: نسخهٔ قبلی همهٔ falsyها را دور می‌ریخت).
+    کلیدهای ناشناخته نادیده گرفته می‌شوند (schema ثابت pydantic).
     """
     data = defaults.model_dump()
     for key in data:
-        if key in config and config[key] not in (None, "", 0):
-            data[key] = config[key]
+        if key not in config:
+            continue
+        val = config[key]
+        if val is None:
+            continue
+        if isinstance(val, str) and val == "":
+            continue  # رشتهٔ خالی = «تنظیم نشده» برای فیلدهای متنی
+        data[key] = val
     return type(defaults).model_validate(data)
 
 

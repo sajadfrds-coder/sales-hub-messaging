@@ -48,8 +48,6 @@ WELCOME_PLAIN = (
     "برایتان ارسال می‌شود."
 )
 
-_REF_PREFIXES = ("/start ", "/start@")
-
 
 def build_webhook_router(pool: Any, settings: Settings) -> APIRouter:
     """Router وب‌هوک — بدون احراز هویت هدری؛ رازِ یکتا «در مسیر» است."""
@@ -101,9 +99,6 @@ def build_webhook_router(pool: Any, settings: Settings) -> APIRouter:
     return router
 
 
-# --------------------------------------------------------------------- helpers
-
-
 async def _resolve_tenant(
     pool: Any, settings: Settings, channel: Channel, secret: str
 ) -> str | None:
@@ -115,7 +110,7 @@ async def _resolve_tenant(
     if found is None:
         return None
     tenant_id, conn_channel = found
-    if conn_channel is not channel:  # رازِ بات دیگری در مسیر بات دیگر؟
+    if conn_channel is not channel:
         return None
     return tenant_id
 
@@ -123,13 +118,13 @@ async def _resolve_tenant(
 async def _parse_update(request: Request) -> dict[str, Any]:
     try:
         data = await request.json()
-    except Exception:  # noqa: BLE001 — بدنهٔ خراب فقط نادیده گرفته می‌شود
+    except Exception:
         return {}
     return data if isinstance(data, dict) else {}
 
 
 def _extract_chat_and_text(update: dict[str, Any]) -> tuple[str | None, str | None]:
-    """Update تلگرام‌مانند: {message: {chat: {id}, text}} (ساختار بله همین است)."""
+    """Update تلگرام‌مانند: {message: {chat: {id}, text}}."""
     message = update.get("message") or update.get("edited_message") or {}
     if not isinstance(message, dict):
         return None, None
@@ -142,7 +137,7 @@ def _extract_chat_and_text(update: dict[str, Any]) -> tuple[str | None, str | No
 
 
 def _extract_ref_code(text: str) -> str | None:
-    """``/start SH-1A2B3C4D`` → ``SH-1A2B3C4D`` (payload لینک استارت).
+    ""``/start SH-1A2B3C4D`` → ``SH-1A2B3C4D`` (payload لینک استارت).
 
     دو پیشوند پشتیبانی می‌شود:
       * ``/start <ref>``        — پیام خصوصی/عمومی
@@ -166,10 +161,7 @@ async def _bind_start(
     chat_id: str,
     ref_code: str | None,
 ) -> bool:
-    """ثبت chat_id به‌عنوان مخاطبِ باتِ همان مشتری + ردپای STARTED.
-
-    خروجی: True یعنی با ref_code موفق به «مشتری CRM» گره خورد.
-    """
+    """ثبت chat_id به‌عنوان مخاطبِ باتِ همان مشتری + ردپای STARTED."""
     identity = ""
     origin_contact_id: str | None = None
     if ref_code:
@@ -185,7 +177,6 @@ async def _bind_start(
                 """,
                 ref_code,
             )
-        # ref_code فقط در همان مستأجر معتبر است (نشت بین مستأجران ممنوع)
         if row is not None and str(row["item_tenant"]) == tenant_id:
             identity = (row["crm_identity_id"] or "").strip()
             origin_contact_id = str(row["contact_id"])
@@ -200,14 +191,11 @@ async def _bind_start(
         verify=True,
         tenant_id=tenant_id,
     )
-    # STARTED = رضایت فعال + started_at → کمپین‌های بعدی این chat را از بات می‌گیرند
     await outbox.record_consent(
         pool, bot_contact_id, ConsentEventType.STARTED, source="webhook_start"
     )
 
     if origin_contact_id:
-        # مخاطب مبدأ (مثلاً شماره‌موس سفیر) هم استارت‌شده علامت می‌خورد تا
-        # پیام‌های بعدی به همان شماره، دیگر لینک استارت تکراری نگیرند.
         await outbox.record_consent(
             pool, origin_contact_id, ConsentEventType.STARTED, source="webhook_start"
         )
@@ -232,5 +220,5 @@ async def _send_welcome(
             await adapter.send_text(chat_id, WELCOME_BOUND if bound else WELCOME_PLAIN)
         finally:
             await adapter.close()
-    except Exception:  # خوش‌آمد اختیاری است — پاسخ وب‌هوک نمی‌شکند
+    except Exception:
         logger.warning("ارسال پیام خوش‌آمد ناموفق بود (chat_id=%s)", chat_id, exc_info=True)

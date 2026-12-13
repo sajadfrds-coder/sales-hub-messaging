@@ -47,9 +47,6 @@ logger = logging.getLogger(__name__)
 CONTACT_MIN_GAP_S = 2.0
 
 
-# ------------------------------------------------------------------ provider
-
-
 class _AdapterProvider:
     """تأمین آداپتور: دیکشنری ایستا (legacy) یا registry چندمستأجری.
 
@@ -110,11 +107,8 @@ class SendWorker:
         self._worker_id = f"send-{id(self):x}"
         self._channel_locks: dict[tuple[str, Channel], asyncio.Lock] = {}
         self._last_send: dict[tuple[str, Channel], float] = {}
-        # کش نام کاربری ربات (tenant, channel) → bot_username — برای لینک استارت
         self._bot_usernames: dict[tuple[str, Channel], str | None] = {}
         self._stopping = asyncio.Event()
-
-    # ------------------------------------------------------------------ control
 
     async def run_forever(self, channels: Sequence[Channel] | None = None) -> None:
         if channels is None:
@@ -122,15 +116,12 @@ class SendWorker:
         if not channels:
             raise RuntimeError("کانال فعالی برای این worker پیکربندی نشده است")
 
-        if self._provider._static is not None:  # مسیر ایستا
+        if self._provider._static is not None:
             for ch in channels:
                 adapter = await self._provider.get("", ch)
                 await adapter.start()
                 healthy = await adapter.health_check()
                 logger.info("channel=%s health=%s", ch.value, healthy)
-        # مسیر چندمستأجری: آداپتورها تنباً و در «اولین ارسال واقعی» ساخته و
-        # start می‌شوند (هر مستأجر اتصال خودش را دارد؛ health زندهٔ هر اتصال
-        # در فاز onboarding همین مستأجر verify شده است).
 
         logger.info(
             "send-worker started channels=%s worker=%s multi_tenant=%s",
@@ -153,8 +144,6 @@ class SendWorker:
     async def stop(self) -> None:
         self._stopping.set()
 
-    # -------------------------------------------------------------------- core
-
     async def _tick(self, channels: Sequence[Channel]) -> int:
         items = await outbox.claim_due_items(
             self._pool, channels, self._worker_id, self._settings.worker.batch_size
@@ -165,7 +154,6 @@ class SendWorker:
 
     async def _process_item(self, item: dict[str, Any] | asyncpg.Record) -> None:
         channel = Channel(item["platform"])
-        # asyncpg.Record و dict هر دو Mapping هستند؛ نبود کلید یعنی مسیر ایستا
         tenant_id = str(item["tenant_id"]) if "tenant_id" in item else ""
         adapter = await self._provider.get(tenant_id, channel)
         started = datetime.now(UTC)
@@ -175,15 +163,10 @@ class SendWorker:
             await self._pace(tenant_id, channel, adapter)
             handle = security.decrypt(item["handle_encrypted"])
             caption = item["caption"] or ""
-            # حل مشکل کلد-استارت (FR-040): اگر گیرنده هنوز ربات را استارت نکرده
-            # و برای این کانال نام ربات تنظیم شده، لینک استارت به پیام الصاق
-            # می‌شود (idempotent؛ در retry دوباره الصاق نمی‌شود).
             if needs_start_link(item):
                 bot_username = await self._bot_username(tenant_id, channel)
                 if bot_username:
                     caption = append_start_link(caption, channel, bot_username, item["ref_code"])
-            # شناسهٔ پایدار آیتم صف → کانال‌هایی که idempotency سمت سرور
-            # دارند (سفیر بله: request_id) از آن برای replay ایمن استفاده می‌کنند.
             idem = str(item["id"])
             if item["kind"] == "document":
                 file_path = Path(self._settings.storage.root) / item["storage_key"]
@@ -193,18 +176,10 @@ class SendWorker:
             else:
                 result = await adapter.send_text(handle, caption, idempotency_key=idem)
         except PermanentSendError as exc:
-            await self._record(
-                item,
-                started,
-                t0,
-                "FAILED",
-                exc,
-                result=None,
-            )
+            await self._record(item, started, t0, "FAILED", exc, result=None)
         except TransientSendError as exc:
             await self._on_transient(item, started, t0, exc)
         except UnknownSendError as exc:
-            # فراخوانی انجام شد ولی نتیجه مبهم است؛ هیچ ارسال مجدد خودکار نداریم.
             await self._record(item, started, t0, "UNKNOWN", exc, result=None)
             logger.error(
                 "UNKNOWN send ref=%s code=%s — نیازمند reconcile انسانی",
@@ -223,8 +198,6 @@ class SendWorker:
             logger.exception("پردازش غیرمنتظره ref=%s", item["ref_code"])
         else:
             await self._record(item, started, t0, "ACCEPTED", None, result=result)
-
-    # ----------------------------------------------------------- outcomes/pace
 
     async def _on_transient(
         self,
@@ -312,12 +285,6 @@ class SendWorker:
         return delay
 
     async def _pace(self, tenant_id: str, channel: Channel, adapter: MessagingAdapter) -> None:
-        """کنترل نرخ: قفل (مستأجر، کانال) + حداقل فاصله بین دو ارسال.
-
-        کلید نرخ به تفکیک مستأجر است: نرخ ارسال یک مستأجر هرگز سهمیه/نرخ
-        مستأجر دیگر را قفل نمی‌کند. min_interval هر آداپتور از پیکربندی
-        «خودِ همان مستأجر» می‌آید؛ fallback پیش‌فرض سراسری Settings است.
-        """
         key = (tenant_id, channel)
         lock = self._channel_locks.setdefault(key, asyncio.Lock())
         min_interval = float(
@@ -347,7 +314,11 @@ class SendWorker:
     async def _bot_username(self, tenant_id: str, channel: Channel) -> str | None:
         """نام ربات برای لینک استارت — چندمستأجری از DB، ایستا از Settings.
 
-        نتیجهٔ «تنظیم نشده» (None) هم کش می‌شود تا هر آیتم یک SELECT نزند.
+        ⭐ کانال‌های شماره‌محور (BALE_SAFIR / SMSIR) لینک استارت به «ربات بله»
+        اشاره می‌کنند، نه به خودشان (سفیر پیامک است، ربات نیست). اگر مستأجر
+        bot_username را روی اتصال همین کانال تنظیم نکرده، به اتصال BALE همان
+        مستأجر fallback می‌کنیم — بدون این fallback، پیام‌های سفیر هیچ‌گاه
+        لینک استارت نمی‌گیرند و مشکل کلد-استارت حل نمی‌شود.
         """
         key = (tenant_id, channel)
         if key in self._bot_usernames:
@@ -356,20 +327,22 @@ class SendWorker:
         if self._provider._registry is not None:
             try:
                 username = await get_bot_username(self._pool, tenant_id, channel)
-            except Exception:  # نبود ستون/خطای DB نباید ارسال را متوقف کند
+                if not username and channel in (Channel.BALE_SAFIR, Channel.SMSIR):
+                    username = await get_bot_username(self._pool, tenant_id, Channel.BALE)
+            except Exception:
                 logger.warning("خواندن bot_username ناموفق بود", exc_info=True)
         else:
             username = self._static_bot_username(channel)
+            if not username and channel in (Channel.BALE_SAFIR, Channel.SMSIR):
+                username = self._static_bot_username(Channel.BALE)
         self._bot_usernames[key] = username
         return username
 
     def _static_bot_username(self, channel: Channel) -> str | None:
-        """نام ربات از تنظیمات سراسری (استقرار تک‌کاربره)."""
         s = self._settings
         mapping = {
             Channel.BALE: s.bale.bot_username,
             Channel.BALE_SAFIR: s.bale_safir.bot_username,
-            # پیامک واقعی: لینک استارت داخل متن، به «ربات بله» اشاره می‌کند
             Channel.SMSIR: s.smsir.bot_username,
             Channel.EITAA: s.eitaa.bot_username,
             Channel.RUBIKA: s.rubika.bot_username,
