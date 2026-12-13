@@ -53,7 +53,17 @@ def build_app(settings: Settings | None = None) -> FastAPI:
     async def require_token(
         x_internal_token: str | None = Header(default=None, alias="X-Internal-Token"),
     ) -> None:
-        if settings.api.internal_token and x_internal_token != settings.api.internal_token:
+        if not settings.api.internal_token:
+            # fail-closed: بدون توکنِ پیکربندی‌شده، API در محیط تولید نباید
+            # باز باشد. حالت dev با SHM_API__ALLOW_NO_AUTH=true فعال می‌شود.
+            if not _allow_no_auth(settings):
+                raise HTTPException(
+                    status.HTTP_503_SERVICE_UNAVAILABLE,
+                    "SHM_API__INTERNAL_TOKEN تنظیم نشده است؛ API غیرفعال است. "
+                    "برای محیط توسعه SHM_API__ALLOW_NO_AUTH=true تنظیم کنید.",
+                )
+            return
+        if x_internal_token != settings.api.internal_token:
             raise HTTPException(status.HTTP_401_UNAUTHORIZED, "توکن داخلی نامعتبر است")
 
     async def require_requester(
@@ -70,24 +80,31 @@ def build_app(settings: Settings | None = None) -> FastAPI:
                 except TenantNotFound as exc:
                     raise HTTPException(status.HTTP_401_UNAUTHORIZED, str(exc)) from exc
                 return Requester(admin=False, tenant_id=tenant.id)
-        if settings.api.internal_token and x_internal_token != settings.api.internal_token:
+        if not settings.api.internal_token:
+            if not _allow_no_auth(settings):
+                raise HTTPException(
+                    status.HTTP_503_SERVICE_UNAVAILABLE,
+                    "SHM_API__INTERNAL_TOKEN تنظیم نشده است؛ API غیرفعال است.",
+                )
+            return Requester(admin=True, tenant_id=SYSTEM_TENANT_ID)
+        if x_internal_token != settings.api.internal_token:
             raise HTTPException(status.HTTP_401_UNAUTHORIZED, "احراز هویت الزامی است")
         return Requester(admin=True, tenant_id=SYSTEM_TENANT_ID)
 
     app = FastAPI(
         title="Sales Hub Messaging — Internal API",
         version="0.1.0",
-        docs_url=None,  # API داخلی؛ مستندات غیرفعال
+        docs_url=None,
         redoc_url=None,
     )
     app.state.settings = settings
 
     @app.on_event("startup")
     async def _startup() -> None:
-        if not settings.api.internal_token:
-            logger.warning(
-                "SHM_API__INTERNAL_TOKEN خالی است؛ API بدون احراز هویت اجرا می‌شود. "
-                "این حالت فقط برای محیط توسعه/پشت شبکهٔ بسته مجاز است."
+        if not settings.api.internal_token and not _allow_no_auth(settings):
+            logger.error(
+                "SHM_API__INTERNAL_TOKEN خالی است و SHM_API__ALLOW_NO_AUTH=true "
+                "نیست؛ همهٔ endpointهای محافظت‌شده 503 برمی‌گردانند."
             )
         app.state.pool = await db_mod.create_pool(settings.database.url)
 
@@ -95,25 +112,17 @@ def build_app(settings: Settings | None = None) -> FastAPI:
     async def _shutdown() -> None:
         await app.state.pool.close()
 
-    # Onboarding خودخدمت مستأجران (فاز R&D) — /api/v1/tenants و /api/v1/me/*
     app.include_router(build_onboarding_router(_LazyPool(app), settings, require_token))
-
-    # وب‌هوک استارت ربات (بدون توکن — راز یکتا در مسیر است):
-    # POST /api/v1/webhooks/{platform}/{secret}
     app.include_router(build_webhook_router(_LazyPool(app), settings))
-
-    # ------------------------------------------------------------------ health
 
     @app.get("/healthz", tags=["ops"])
     async def healthz() -> dict[str, Any]:
-        # بدون توکن — فقط برای لود‌بالانس/مانیتورینگ.
         try:
             await app.state.pool.execute("SELECT 1")
             return {"ok": True, "version": __version__, "db": True}
-        except Exception as exc:
-            raise HTTPException(503, f"db: {exc}") from exc
-
-    # ---------------------------------------------------------------- contacts
+        except Exception:
+            logger.warning("healthz: DB ping ناموفق", exc_info=True)
+            raise HTTPException(503, "db unavailable") from None
 
     @app.post("/api/v1/contacts", status_code=201, tags=["contacts"])
     async def register_contact(
@@ -121,10 +130,10 @@ def build_app(settings: Settings | None = None) -> FastAPI:
     ) -> dict[str, Any]:
         try:
             platform = Channel(body["platform"])
-        except (KeyError, ValueError) as exc:
-            raise HTTPException(422, "platform نامعتبر است") from exc
-        # مدیر می‌تواند با tenant_id در بدنه به‌جای مستأجر خاص عمل کند؛
-        # مستأجر همیشه «خودش» است و هرگز نمی‌تواند مستأجر دیگری را بنویسد.
+            crm_identity_id = str(body["crm_identity_id"])
+            handle = str(body["handle"]).strip()
+        except (KeyError, ValueError, TypeError) as exc:
+            raise HTTPException(422, f"بدنهٔ درخواست نامعتبر: {exc}") from exc
         tenant_id = (
             str(body.get("tenant_id") or requester.tenant_id)
             if requester.admin
@@ -132,9 +141,9 @@ def build_app(settings: Settings | None = None) -> FastAPI:
         )
         contact_id = await outbox.register_contact(
             app.state.pool,
-            crm_identity_id=body["crm_identity_id"],
+            crm_identity_id=crm_identity_id,
             platform=platform,
-            handle=str(body["handle"]).strip(),
+            handle=handle,
             handle_type=body.get("handle_type") or _default_handle_type(platform),
             source=body.get("source", "crm_import"),
             verify=bool(body.get("verify", False)),
@@ -148,14 +157,10 @@ def build_app(settings: Settings | None = None) -> FastAPI:
     ) -> dict[str, Any]:
         try:
             event = ConsentEventType(body["action"])
-        except ValueError as exc:
-            raise HTTPException(
-                422, "action باید grant|revoke|started|block باشد"
-            ) from exc
+        except (KeyError, ValueError) as exc:
+            raise HTTPException(422, "action باید grant|revoke|started|block باشد") from exc
         await outbox.record_consent(app.state.pool, contact_id, event, body.get("source"))
         return {"contact_id": contact_id, "consent": event.value}
-
-    # ------------------------------------------------------------ send requests
 
     @app.post("/api/v1/send-requests", status_code=202, tags=["sending"])
     async def create_request(
@@ -164,8 +169,6 @@ def build_app(settings: Settings | None = None) -> FastAPI:
         idempotency_key: str = Header(alias="Idempotency-Key"),
         requester: Requester = Depends(require_requester),
     ) -> dict[str, Any]:
-        # مستأجر: Idempotency-Key در دامنهٔ او sandbox می‌شود تا دو مستأجر
-        # با یک کلید مشترک هرگز روی درخواست هم برخورد نکنند.
         scoped_key = (
             idempotency_key
             if requester.admin
@@ -185,7 +188,7 @@ def build_app(settings: Settings | None = None) -> FastAPI:
                 outbox.TargetIn(platform=Channel(t["platform"]), contact_id=t["contact_id"])
                 for t in body.get("targets", [])
             ]
-        except (KeyError, ValueError) as exc:
+        except (KeyError, ValueError, TypeError) as exc:
             raise HTTPException(422, f"بدنهٔ درخواست نامعتبر: {exc}") from exc
 
         if not files and not (body.get("message_text") or "").strip():
@@ -197,7 +200,7 @@ def build_app(settings: Settings | None = None) -> FastAPI:
             request_id, created = await outbox.create_send_request(
                 app.state.pool,
                 idempotency_key=scoped_key,
-                crm_identity_id=body["crm_identity_id"],
+                crm_identity_id=body.get("crm_identity_id", ""),
                 message_text=body.get("message_text", ""),
                 files=files,
                 targets=targets,
@@ -207,7 +210,6 @@ def build_app(settings: Settings | None = None) -> FastAPI:
                 tenant_id=requester.tenant_id,
             )
         except outbox.InvalidTargetError as exc:
-            # مقصد بدون رضایت/verify یا متعلق به مستأجر دیگر → ارسال ممنوع
             raise HTTPException(409, str(exc)) from exc
 
         if not created:
@@ -224,8 +226,6 @@ def build_app(settings: Settings | None = None) -> FastAPI:
     async def get_request(request_id: str, _: None = Depends(require_token)) -> dict[str, Any]:
         return await _view_or_404(app, request_id)
 
-    # ----------------------------------------------------------- campaigns
-
     @app.post("/api/v1/campaigns", status_code=202, tags=["campaigns"])
     async def create_campaign(
         body: dict[str, Any],
@@ -233,10 +233,6 @@ def build_app(settings: Settings | None = None) -> FastAPI:
         idempotency_key: str = Header(alias="Idempotency-Key"),
         requester: Requester = Depends(require_requester),
     ) -> dict[str, Any]:
-        """کمپین هوشمند: ارسال به همهٔ مخاطبین CRMِ دارای شماره، با انتخاب
-        خودکار کانال هر مخاطب — باتِ استارت‌شده، یا پیامکِ همراه لینک استارت.
-        """
-        # مدیر می‌تواند به‌جای مستأجر خاصی عمل کند؛ مستأجر فقط «خودش».
         tenant_id = (
             str(body.get("tenant_id") or requester.tenant_id)
             if requester.admin
@@ -295,6 +291,13 @@ def build_app(settings: Settings | None = None) -> FastAPI:
     return app
 
 
+def _allow_no_auth(settings: Settings) -> bool:
+    """حالت dev: فقط با SHM_API__ALLOW_NO_AUTH=true فعال می‌شود."""
+    import os
+
+    return os.getenv("SHM_API__ALLOW_NO_AUTH", "").lower() in ("1", "true", "yes")
+
+
 async def _view_or_404(app: FastAPI, request_id: str) -> dict[str, Any]:
     view = await outbox.get_request_view(app.state.pool, request_id)
     if view is None:
@@ -304,8 +307,8 @@ async def _view_or_404(app: FastAPI, request_id: str) -> dict[str, Any]:
 
 def _default_handle_type(platform: Channel) -> str:
     return {
-        Channel.BALE_SAFIR: "phone",      # سفیر بله: ارسال با شماره موبایل
-        Channel.SMSIR: "phone",           # پیامک واقعی SMS.ir
+        Channel.BALE_SAFIR: "phone",
+        Channel.SMSIR: "phone",
         Channel.RUBIKA: "user_guid",
         Channel.TELEGRAM_USER: "phone",
     }.get(platform, "chat_id")
@@ -327,9 +330,8 @@ _CAMPAIGN_EXAMPLE = """
   "created_by": "operator-1"
 }
 
-routing.mode: auto (بات اگر استارت کرده، وگرنه پیامک) | bot_only | sms_only
-routing.sms_platform: bale_safir (فایل تا ۵۰۰MB داخل بله) | smsir (پیامک
-واقعی GSM — فقط-متن؛ برای شماره‌هایی که بله ندارند) | telegram_user
+routing.mode: auto | bot_only | sms_only
+routing.sms_platform: bale_safir | smsir | telegram_user
 """
 
 _EXAMPLE = """
