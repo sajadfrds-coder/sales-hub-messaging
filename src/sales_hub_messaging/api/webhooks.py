@@ -118,7 +118,7 @@ async def _resolve_tenant(
 async def _parse_update(request: Request) -> dict[str, Any]:
     try:
         data = await request.json()
-    except Exception:
+    except Exception:  # noqa: BLE001 — بدنهٔ خراب فقط نادیده گرفته می‌شود
         return {}
     return data if isinstance(data, dict) else {}
 
@@ -137,7 +137,7 @@ def _extract_chat_and_text(update: dict[str, Any]) -> tuple[str | None, str | No
 
 
 def _extract_ref_code(text: str) -> str | None:
-    ""``/start SH-1A2B3C4D`` → ``SH-1A2B3C4D`` (payload لینک استارت).
+    """parses ``/start SH-1A2B3C4D`` into ``SH-1A2B3C4D`` (start-link payload).
 
     دو پیشوند پشتیبانی می‌شود:
       * ``/start <ref>``        — پیام خصوصی/عمومی
