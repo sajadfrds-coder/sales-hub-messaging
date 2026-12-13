@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import random
 from datetime import UTC, datetime
 from pathlib import Path
@@ -23,6 +24,7 @@ from typing import Any
 from sales_hub_messaging.adapters.http_base import (
     BaseHttpAdapter,
     _HttpError,
+    stat_document,
     upload_timeout_s,
 )
 from sales_hub_messaging.config import RubikaSettings
@@ -49,11 +51,15 @@ class RubikaAdapter(MessagingAdapter, BaseHttpAdapter):
     async def send_text(
         self, to: str, text: str, *, idempotency_key: str | None = None
     ) -> AdapterResult:
-        # idempotency_key سمت سروری ندارد؛ فقط «rnd» تصادفی برای idempotency کلاینت است.
+        # rnd از idempotency_key مشتق می‌شود تا retry همان کلید، همان rnd را
+        # بفرستد و روبیکا بتواند تکرار را تشخیص دهد (idempotency کلاینت).
         try:
             body = await self._post(
                 "sendMessage",
-                json={"object_guid": to, "text": text, "rnd": _rnd(), "metadata": None},
+                json={
+                    "object_guid": to, "text": text,
+                    "rnd": _rnd(idempotency_key), "metadata": None,
+                },
             )
         except _HttpError as exc:
             raise _to_rubika_error(exc) from exc
@@ -63,14 +69,14 @@ class RubikaAdapter(MessagingAdapter, BaseHttpAdapter):
         self, to: str, file_path: Path, caption: str = "", *,
         idempotency_key: str | None = None,
     ) -> AdapterResult:
-        stat = file_path.stat()
-        self.capabilities.check_document_size(stat.st_size)
+        size_bytes = stat_document(file_path)
+        self.capabilities.check_document_size(size_bytes)
         with file_path.open("rb") as fh:
             try:
                 upload = await self._post(
                     "upload",
                     files={"file": (file_path.name, fh, "application/pdf")},
-                    timeout_s=upload_timeout_s(stat.st_size),
+                    timeout_s=upload_timeout_s(size_bytes),
                 )
             except _HttpError as exc:
                 raise _to_rubika_error(exc) from exc
@@ -81,7 +87,7 @@ class RubikaAdapter(MessagingAdapter, BaseHttpAdapter):
                 json={
                     "object_guid": to,
                     "text": caption,          # متن همراه فایل در همان پیام
-                    "rnd": _rnd(),
+                    "rnd": _rnd(idempotency_key),
                     "metadata": None,
                     "file_inline": file_inline,
                 },
@@ -111,9 +117,13 @@ class RubikaAdapter(MessagingAdapter, BaseHttpAdapter):
     @staticmethod
     def _result(body: dict) -> AdapterResult:
         status = str(body.get("status", "")).upper()
-        if status not in {"OK", "SUCCESS", ""}:
+        if status not in {"OK", "SUCCESS"}:
+            # وضعیت خالی یا هر مقدار غیر از OK/SUCCESS = رد شدن؛ نبود status
+            # هم رد شدن است (نه موفق خاموش — داده مفقودی).
+            msg = str(body.get("message") or body.get("error") or "rubika rejected")[:300]
             raise PermanentSendError(
                 f"rubika_{status or 'rejected'}",
+                msg,
                 detail={"body": body},
             )
         data = body.get("data") or {}
@@ -125,8 +135,17 @@ class RubikaAdapter(MessagingAdapter, BaseHttpAdapter):
         )
 
 
-def _rnd() -> int:
-    """پارامتر rnd روبیکا — عدد تصادفی برای idempotency در سطح کلاینت."""
+def _rnd(idempotency_key: str | None = None) -> int:
+    """پارامتر rnd روبیکا — عدد یکتا برای idempotency در سطح کلاینت.
+
+    اگر ``idempotency_key`` داده شود (شناسهٔ پایدار آیتم صف)، rnd به‌صورت
+    قطعی از آن مشتق می‌شود تا retry همان کلید، همان rnd را بفرستد و روبیکا
+    بتواند پیام تکراری را تشخیص دهد. بدون آن، عدد تصادفی (رفتار پیشین —
+    که در retry باعث پیام دوبل می‌شد).
+    """
+    if idempotency_key:
+        digest = hashlib.sha256(idempotency_key.encode()).digest()
+        return 10**12 + int.from_bytes(digest[:6], "big") % (10**13 - 10**12)
     return random.randint(10**12, 10**13 - 1)
 
 

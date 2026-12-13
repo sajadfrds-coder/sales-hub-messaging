@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -36,6 +37,27 @@ def upload_timeout_s(size_bytes: int, base_s: float = 25.0) -> float:
     UNKNOWN غیرضروری) می‌انجامید؛ برای آپلود، timeout با حجم فایل کشیده می‌شود.
     """
     return max(base_s, size_bytes / UPLOAD_ASSUMED_BPS)
+
+
+def stat_document(file_path: Path) -> int:
+    """اندازهٔ فایل پیوست را برمی‌گرداند؛ نبود فایل = خطای قطعی (نه UNKNOWN).
+
+    بدون این پوشش، ``FileNotFoundError`` به‌عنوان خطای غیرمنتظره به worker
+    می‌رسد و آیتم به‌جای FAILED به‌عنوان UNKNOWN ثبت می‌شود (ارسال مجدد ممنوع،
+    صف reconcile آلوده می‌شود).
+    """
+    try:
+        return file_path.stat().st_size
+    except FileNotFoundError as exc:
+        raise PermanentSendError(
+            "storage_file_missing",
+            f"فایل پیوست در storage یافت نشد: {file_path}",
+        ) from exc
+    except OSError as exc:
+        raise PermanentSendError(
+            "storage_file_unreadable",
+            f"خواندن فایل پیوست ناموفق بود: {file_path} ({exc})",
+        ) from exc
 
 
 class BaseHttpAdapter:
@@ -79,8 +101,12 @@ class BaseHttpAdapter:
             raise UnknownSendError("transport_error", str(exc)) from exc
 
         if response.status_code == 429:
+            retry_after = _extract_retry_after(response)
             raise TransientSendError(
-                "rate_limited", "429 از سرویس‌دهنده", detail={"body": _safe_body(response)}
+                "rate_limited",
+                f"429 از سرویس‌دهنده؛ retry_after={retry_after}",
+                retry_after_s=retry_after,
+                detail={"body": _safe_body(response)},
             )
         if response.status_code >= 500:
             raise TransientSendError(
@@ -151,10 +177,20 @@ class _HttpError(PermanentSendError):
 
 
 def _safe_body(response: httpx.Response) -> dict[str, Any]:
+    """بدنهٔ پاسخ را به‌صورت dict برمی‌گرداند؛ هرگز exception پرتاب نمی‌کند.
+
+    ⚠️ این تابع در ساخت آرگومان ``detail=`` برای ``TransientSendError``/
+    ``_HttpError`` استفاده می‌شود و نباید خطا پرتاب کند، وگرنه خطای اصلی
+    (مثلاً 5xx → TRANSIENT) با خطای جایگزین (UNKNOWN) پوشانده می‌شود.
+    نسخهٔ قبلی ``_parse_json`` را صدا می‌زد که ``UnknownSendError`` (نه
+    ``ValueError``) پرتاب می‌کرد و بدنهٔ غیر-JSON (مثل HTML خطای nginx)
+    باعث می‌شد آیتم به‌جای RETRY به‌عنوان UNKNOWN ثبت شود.
+    """
     try:
-        return _parse_json(response)
+        parsed = response.json()
     except ValueError:
         return {"raw": response.text[:512]}  # متن ممکن است توکن/PII داشته باشد؛ کوتاه می‌کنیم
+    return parsed if isinstance(parsed, dict) else {"raw": response.text[:512]}
 
 
 def _parse_json(response: httpx.Response) -> dict[str, Any]:
