@@ -152,7 +152,11 @@ async def route_crm_audience(
                 tenant_id,
                 bot_channel.value,
             )
-            bot_map = {r["crm_identity_id"]: str(r["id"]) for r in bot_rows}
+            bot_map = {
+                str(r["crm_identity_id"]): str(r["id"])
+                for r in bot_rows
+                if r["crm_identity_id"]  # identity خالی = ورود ممنوع (باگ «همیشه یک نفر»)
+            }
 
         # ۳) مخاطبان دارای موبایل + نقشهٔ مخاطبین پیامکی موجود (بر اساس hash)
         with_phone: list[tuple[asyncpg.Record, str, str]] = []
@@ -186,8 +190,12 @@ async def route_crm_audience(
     targets: list[outbox.TargetIn] = []
     for row, phone, phone_hash in with_phone:
         identity = (row["crm_identity_id"] or row["crm_person_id"] or "").strip()
+        # ⚠️ رفع باگ «همیشه به یک نفر می‌رود»: اگر identity خالی باشد، نباید
+        # در bot_map جستجو شود — در غیر این صورت همهٔ مخاطبین بدون identity
+        # به همان یک مخاطبی که identity خالی دارد و بات را استارت کرده نگاشت
+        # می‌شوند و پیام همیشه به همان یک نفر می‌رود.
         bot_contact_id = (
-            bot_map.get(identity) if mode is not RoutingMode.SMS_ONLY else None
+            bot_map.get(identity) if (identity and mode is not RoutingMode.SMS_ONLY) else None
         )
 
         if mode is RoutingMode.BOT_ONLY and not bot_contact_id:
@@ -398,7 +406,7 @@ async def create_campaign(
     """مسیریابی مخاطبان CRM + ساخت درخواست ارسال — خروجی برای API/CLI.
 
     idempotent: کلید تکراری درخواست موجود را برمی‌گرداند (هیچ دوبل‌فرستی).
-    """
+n    """
     _validate_smsir_spec(spec)
     routing = await route_crm_audience(
         pool,
