@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import logging
 from collections import OrderedDict
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -28,6 +29,7 @@ from typing import Any
 from sales_hub_messaging.adapters.http_base import (
     BaseHttpAdapter,
     _HttpError,
+    stat_document,
     upload_timeout_s,
 )
 from sales_hub_messaging.config import BaleSettings
@@ -44,6 +46,14 @@ logger = logging.getLogger(__name__)
 
 MAX_TEXT_CHARS = 4096  # مستند رسمی: text بین ۱ تا ۴۰۹۶ کاراکتر
 FILE_ID_CACHE_MAX = 128  # سقف کش file_id (رفع باگ بی‌سقف بودن حافظهٔ worker)
+
+
+@dataclass(slots=True)
+class _Stat:
+    """پوشال minimalist برای ارسال size به _bootstrap_file_id (که فقط size می‌خواهد)."""
+
+    st_size: int
+    st_mtime_ns: int = 0
 
 
 class BaleAdapter(MessagingAdapter, BaseHttpAdapter):
@@ -88,8 +98,13 @@ class BaleAdapter(MessagingAdapter, BaseHttpAdapter):
         self, to: str, text: str, *, idempotency_key: str | None = None
     ) -> AdapterResult:
         _check_text_length(text)
+        payload: dict[str, Any] = {"chat_id": to, "text": text}
+        # parse_mode اختیاری: اگه متن HTML/Markdown دارد (مثلاً لینک استارت)،
+        # با HTML می‌فرستیم تا بله لینک‌ها را clickable کند. متون عادی بی‌ضرر است.
+        if self._looks_like_html(text):
+            payload["parse_mode"] = "HTML"
         try:
-            body = await self._post("sendMessage", json={"chat_id": to, "text": text})
+            body = await self._post("sendMessage", json=payload)
         except _HttpError as exc:
             raise _to_bale_error(exc) from exc
         return self._result(body)
@@ -99,26 +114,33 @@ class BaleAdapter(MessagingAdapter, BaseHttpAdapter):
         idempotency_key: str | None = None,
     ) -> AdapterResult:
         _check_text_length(caption, is_caption=True)
-        stat = file_path.stat()
-        self.capabilities.check_document_size(stat.st_size)
+        size_bytes = stat_document(file_path)
+        self.capabilities.check_document_size(size_bytes)
         if self._business:
             # مستند API کسب‌وکاری: ارسال فایل فقط با file_id (نه multipart/URL)
-            file_id = await self._bootstrap_file_id(file_path, stat)
+            file_id = await self._bootstrap_file_id(file_path, _Stat(size_bytes))
             try:
                 payload: dict = {"chat_id": to, "document": file_id}
                 if caption:
                     payload["caption"] = caption
+                    if self._looks_like_html(caption):
+                        payload["parse_mode"] = "HTML"
                 body = await self._post("sendDocument", data=payload)
             except _HttpError as exc:
                 raise _to_bale_error(exc) from exc
             return self._result(body)
         with file_path.open("rb") as fh:
             try:
+                data: dict[str, Any] = {"chat_id": to}
+                if caption:
+                    data["caption"] = caption
+                    if self._looks_like_html(caption):
+                        data["parse_mode"] = "HTML"
                 body = await self._post(
                     "sendDocument",
-                    data={"chat_id": to, **({"caption": caption} if caption else {})},
+                    data=data,
                     files={"document": (file_path.name, fh, "application/pdf")},
-                    timeout_s=upload_timeout_s(stat.st_size),
+                    timeout_s=upload_timeout_s(size_bytes),
                 )
             except _HttpError as exc:
                 raise _to_bale_error(exc) from exc
@@ -157,6 +179,8 @@ class BaleAdapter(MessagingAdapter, BaseHttpAdapter):
             body = await self._post("getMe")
         except Exception as exc:  # noqa: BLE001
             return False, f"getMe ناموفق: {exc}"
+        if not body.get("ok"):
+            return False, f"getMe پاسخ ناموفق داد: {body.get('description') or body}"
         result = body.get("result") or {}
         username = result.get("username") or result.get("first_name") or "?"
         lane = "کسب‌وکاری" if self._business else "معمولی"
@@ -175,7 +199,7 @@ class BaleAdapter(MessagingAdapter, BaseHttpAdapter):
         اکنون بلافاصله با ``deleteMessage`` (best-effort) پاک می‌شود تا PDF
         مشتری در چت bootstrap ماندگار نشود.
         """
-        cache_key = (str(file_path), stat.st_size, stat.st_mtime_ns)
+        cache_key = (str(file_path), stat.st_size, getattr(stat, "st_mtime_ns", 0))
         cached = self._file_ids.get(cache_key)
         if cached:
             self._file_ids.move_to_end(cache_key)  # LRU: تازه‌ترین در انتها
@@ -210,6 +234,16 @@ class BaleAdapter(MessagingAdapter, BaseHttpAdapter):
         while len(self._file_ids) > FILE_ID_CACHE_MAX:
             self._file_ids.popitem(last=False)  # حذف قدیمی‌ترین (LRU)
         return str(file_id)
+
+    @staticmethod
+    def _looks_like_html(text: str) -> bool:
+        """اگه متن شامل تگ‌های HTML معروف بله است، parse_mode=HTML می‌فرستیم.
+
+        بله زیرمجموعه‌ای از HTML را پشتیبانی می‌کند: <b>, <i>, <a href>,
+        <code>, <pre>. اگه متن این تگ‌ها را دارد، بدون parse_mode به‌صورت
+        متن خام نمایش می‌شود و لینک‌ها clickable نیستند (مشکل لینک استارت).
+        """
+        return any(tag in text for tag in ("<b>", "<i>", "<a ", "<a>", "<code>", "<pre>"))
 
     @staticmethod
     def _result(body: dict) -> AdapterResult:

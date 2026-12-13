@@ -34,6 +34,7 @@ from uuid import uuid4
 from sales_hub_messaging.adapters.http_base import (
     BaseHttpAdapter,
     _HttpError,
+    stat_document,
     upload_timeout_s,
 )
 from sales_hub_messaging.config import BaleSafirSettings
@@ -49,7 +50,7 @@ from sales_hub_messaging.domain.ports import (
 
 logger = logging.getLogger(__name__)
 
-_PHONE_RE = re.compile(r"^98\d{10}$")
+_PHONE_RE = re.compile(r"^989\d{9}$")  # موبایل ایران: 98 + 9 + 9 رقم
 
 FILE_ID_CACHE_MAX = 128  # سقف کش file_id (رفع باگ بی‌سقف بودن حافظهٔ worker)
 
@@ -129,9 +130,15 @@ class BaleSafirAdapter(MessagingAdapter, BaseHttpAdapter):
         self, to: str, file_path: Path, caption: str = "", *, idempotency_key: str | None = None
     ) -> AdapterResult:
         phone = normalize_phone(to)
-        stat = file_path.stat()
-        self.capabilities.check_document_size(stat.st_size)
-        cache_key = (str(file_path), stat.st_size, stat.st_mtime_ns)
+        size_bytes = stat_document(file_path)
+        self.capabilities.check_document_size(size_bytes)
+        # mtime واقعی برای کش: stat_document فقط size برمی‌گرداند، پس دوباره stat می‌زنیم
+        # برای cache key. این فراخوانی ایمن است چون فایل همین حالا موجود است.
+        try:
+            mtime_ns = file_path.stat().st_mtime_ns
+        except OSError:
+            mtime_ns = 0
+        cache_key = (str(file_path), size_bytes, mtime_ns)
         file_id = self._file_ids.get(cache_key)
         if file_id is not None:
             self._file_ids.move_to_end(cache_key)  # LRU: تازه‌ترین در انتها
@@ -145,7 +152,7 @@ class BaleSafirAdapter(MessagingAdapter, BaseHttpAdapter):
                         files={"file": (file_path.name, fh, "application/pdf")},
                         # سقف مستند سفیر تا ۵۰۰MB است؛ timeout باید با حجم فایل
                         # کشیده شود (رفع باگ timeout ثابت → UNKNOWN غیرضروری):
-                        timeout_s=upload_timeout_s(stat.st_size, base_s=60.0),
+                        timeout_s=upload_timeout_s(size_bytes, base_s=60.0),
                     )
             except UnknownSendError as exc:
                 # timeout روی upload پیامی نمی‌فرستد؛ آپلود مجدد بی‌خطر است.
@@ -178,16 +185,19 @@ class BaleSafirAdapter(MessagingAdapter, BaseHttpAdapter):
     async def verify_credentials(self) -> tuple[bool, str]:
         """تأیید api-access-key سفیر با «ارسال به شمارهٔ تستی نامعتبر».
 
-        سفیر getMe ندارد؛ به‌جای آن یک پیام به شمارهٔ فرضی ``989000000000``
-        ارسال می‌شود (هیچ پیام واقعی تحویل نمی‌شود):
+        سفیر getMe ندارد؛ به‌جای آن یک پیام به شمارهٔ فرضی ``980000000000``
+        ارسال می‌شود (شمارهٔ غیرموبایل — قطعاً InvalidPhone، هیچ پیام واقعی تحویل
+        نمی‌شود):
           * خطای InvalidPhone(8)/InvalidInput(4) ⇒ اعتبارنامه معتبر است
             (به منطق کسب‌وکارِ سرویس رسیده‌ایم، نه لایهٔ احراز هویت)؛
           * خطای HTTP 401/403 ⇒ کلید اشتباه است؛
           * هر خطای دیگر ⇒ ناموفق با جزئیات.
+        ⚠️ شمارهٔ قبلی ``989000000000`` ممکن بود به کاربر واقعی بله برسد
+        (0990 پیش‌شمارهٔ موبایل واقعی است)؛ ``980000000000`` قطعاً InvalidPhone است.
         """
         probe_body = {
             "bot_id": self._bot_id,
-            "phone_number": "989000000000",
+            "phone_number": "980000000000",
             "message_data": {"message": {"text": "connection-verify"}},
             "request_id": f"verify-{uuid4()}",
         }
@@ -240,12 +250,24 @@ class BaleSafirAdapter(MessagingAdapter, BaseHttpAdapter):
 
     @staticmethod
     def _result(body: dict[str, Any], *, file_id: str | None = None) -> AdapterResult:
+        """پاسخ موفق سفیر باید message_id داشته باشد؛ نبود آن = UNKNOWN.
+
+        رفع باگ: اگر سفیر ``{}`` برگرداند (بدون message_id و بدون error_data)،
+        نسخهٔ قبلی با external_message_id=None به‌عنوان ACCEPTED ثبت می‌کرد —
+        پیام ممکن است نرسیده باشد ولی آیتم بسته می‌شد. اکنون UnknownSendError
+        تا reconcile انسانی مشخص شود.
+        """
+        message_id = body.get("message_id")
+        if not message_id:
+            raise UnknownSendError(
+                "safir_no_message_id",
+                "پاسخ سفیر فیلد message_id ندارد؛ وضعیت ارسال مبهم است "
+                "(replay ایمن با request_id).",
+            )
         return AdapterResult(
-            external_message_id=str(body.get("message_id"))
-            if body.get("message_id")
-            else None,
+            external_message_id=str(message_id),
             sent_at=datetime.now(UTC),
-            raw={"message_id": body.get("message_id"), "file_id": file_id},
+            raw={"message_id": message_id, "file_id": file_id},
         )
 
 
@@ -285,10 +307,38 @@ def _maybe_safe_replay(exc: UnknownSendError, idempotency_key: str | None) -> Ex
     return exc
 
 
-def _error_to_send_error(error_data: list[Any]) -> Exception:
-    """ترجمهٔ ErrorInfo سفیر به سه کلاس خطای سیستم (FR-030)."""
-    first = error_data[0] if isinstance(error_data, list) else error_data
-    code = int(first.get("code", 0))
+def _error_to_send_error(error_data: Any) -> Exception:
+    """ترجمهٔ ErrorInfo سفیر به سه کلاس خطای سیستم (FR-030).
+
+    رفع باگ: نسخهٔ قبلی فرض می‌کرد error_data همیشه لیست غیرخالی از dict است
+    با فیلد code عددی. ساختارهای دیگر (لیست خالی، string، None، code غیرعددی)
+    باعث IndexError/AttributeError/TypeError و کرش worker می‌شد. اکنون هر
+    ساختار ناشناخته به‌صورت PermanentSendError با پیام روشن برمی‌گردد.
+    """
+    if isinstance(error_data, list):
+        if not error_data:
+            return PermanentSendError(
+                "safir_error_empty",
+                "سفیر error_data خالی برگرداند؛ ساختار پاسخ غیرمنتظره است.",
+                detail={"error_data": error_data},
+            )
+        first = error_data[0]
+    else:
+        first = error_data
+    if not isinstance(first, dict):
+        return PermanentSendError(
+            "safir_error_shape",
+            f"ساختار error_data سفیر غیرمنتظره بود: {str(error_data)[:200]}",
+            detail={"error_data": error_data},
+        )
+    try:
+        code = int(first.get("code") or 0)
+    except (TypeError, ValueError):
+        return PermanentSendError(
+            "safir_error_code_invalid",
+            f"کد خطای سفیر قابل parse نیست: {first}",
+            detail={"error_data": error_data},
+        )
     name = _ERROR_NAMES.get(code, f"SafirError{code}")
     description = str(first.get("description") or "")[:300]
     if code in _TRANSIENT_CODES:
