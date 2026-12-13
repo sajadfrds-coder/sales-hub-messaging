@@ -406,7 +406,7 @@ async def create_campaign(
     """مسیریابی مخاطبان CRM + ساخت درخواست ارسال — خروجی برای API/CLI.
 
     idempotent: کلید تکراری درخواست موجود را برمی‌گرداند (هیچ دوبل‌فرستی).
-n    """
+    """
     _validate_smsir_spec(spec)
     routing = await route_crm_audience(
         pool,
@@ -447,3 +447,153 @@ n    """
     payload["created"] = created
     payload["view"] = await outbox.get_request_view(pool, request_id)
     return payload
+
+
+async def send_to_single_contact(
+    pool: asyncpg.Pool,
+    *,
+    tenant_id: str = SYSTEM_TENANT_ID,
+    idempotency_key: str,
+    crm_person_id: str,
+    message_text: str,
+    files: list[outbox.FileIn] | None = None,
+    bot_channel: Channel = Channel.BALE,
+    sms_channel: Channel = Channel.BALE_SAFIR,
+    auto_consent: bool = False,
+) -> dict[str, Any]:
+    """ارسال پیام به **یک مخاطب خاص** با crm_person_id.
+
+    رفع باگ «همیشه به یک نفر می‌رود»:
+    این تابع مستقیماً crm_person_id را از جدول crm_contacts جست‌وجو می‌کند
+    (نه از طریق crm_identity_id که ممکن است خالی باشد). سپس:
+      * اگر مخاطب بات را استارت کرده → از بات ارسال می‌شود
+      * وگرنه → از سفیر بله (یا کانال شماره‌محور انتخابی) به شماره خودش
+
+    برخلاف create_campaign، این تابع فقط به همان یک مخاطب می‌فرستد.
+    """
+    files = files or []
+    if not files and not message_text.strip():
+        raise ValueError("حداقل یک فایل یا متن پیام الزامی است")
+
+    # ۱) پیدا کردن مخاطب از crm_contacts با crm_person_id دقیق
+    async with pool.acquire() as conn:
+        contact_row = await conn.fetchrow(
+            """
+            SELECT crm_person_id, crm_identity_id, display_name, mobile_phone
+            FROM crm_contacts
+            WHERE tenant_id = $1 AND crm_person_id = $2
+            """,
+            tenant_id,
+            crm_person_id,
+        )
+    if contact_row is None:
+        raise ValueError(f"مخاطب با crm_person_id={crm_person_id} یافت نشد")
+
+    phone = (contact_row["mobile_phone"] or "").strip()
+    identity = (contact_row["crm_identity_id"] or contact_row["crm_person_id"] or "").strip()
+
+    if not phone:
+        raise ValueError(
+            f"مخاطب «{contact_row['display_name']}» شماره موبایل ندارد؛ ارسال ممکن نیست."
+        )
+
+    # ۲) نرمال‌سازی شماره (سفیر فرمت 989… می‌خواهد)
+    from sales_hub_messaging.adapters.bale_safir import normalize_phone
+    try:
+        normalized_phone = normalize_phone(phone)
+    except Exception as exc:
+        raise ValueError(f"شماره موبایل «{phone}» نامعتبر است: {exc}") from exc
+
+    # ۳) بررسی آیا بات را استارت کرده؟ (با identity دقیق)
+    target_contact_id: str | None = None
+    target_platform: Channel = sms_channel  # پیش‌فرض: سفیر بله
+
+    if identity:
+        async with pool.acquire() as conn:
+            bot_row = await conn.fetchrow(
+                """
+                SELECT id FROM customer_messenger_contacts
+                WHERE tenant_id = $1 AND platform = $2
+                  AND crm_identity_id = $3
+                  AND status = 'VERIFIED' AND consent_status = 'GRANTED'
+                  AND started_at IS NOT NULL
+                """,
+                tenant_id,
+                bot_channel.value,
+                identity,
+            )
+        if bot_row is not None:
+            target_contact_id = str(bot_row["id"])
+            target_platform = bot_channel
+
+    # ۴) اگر بات را استارت نکرده، از سفیر بله (شماره‌محور) بفرست
+    if target_contact_id is None:
+        phone_hash = security.lookup_hash(normalized_phone)
+        async with pool.acquire() as conn:
+            existing = await conn.fetchrow(
+                """
+                SELECT id, status, consent_status FROM customer_messenger_contacts
+                WHERE tenant_id = $1 AND platform = $2 AND handle_hash = $3
+                """,
+                tenant_id,
+                sms_channel.value,
+                phone_hash,
+            )
+
+        if existing is not None:
+            if existing["status"] == "BLOCKED":
+                raise ValueError("این مخاطب مسدود شده است.")
+            target_contact_id = str(existing["id"])
+            # اگه رضایت ندارد و auto_consent فعال است، رضایت بده
+            if existing["consent_status"] != "GRANTED":
+                if not auto_consent:
+                    raise ValueError(
+                        "مخاطب رضایت فعال ندارد؛ auto_consent=true لازم است."
+                    )
+                await outbox.record_consent(
+                    pool, target_contact_id, ConsentEventType.GRANTED,
+                    source="single_send_auto",
+                )
+        else:
+            # ثبت مخاطب جدید برای سفیر بله
+            if not auto_consent:
+                raise ValueError(
+                    "مخاطب هنوز ثبت نشده؛ auto_consent=true لازم است."
+                )
+            target_contact_id = await outbox.register_contact(
+                pool,
+                crm_identity_id=identity,
+                platform=sms_channel,
+                handle=normalized_phone,
+                handle_type="phone",
+                source="single_send",
+                verify=True,
+                tenant_id=tenant_id,
+            )
+            await outbox.record_consent(
+                pool, target_contact_id, ConsentEventType.GRANTED,
+                source="single_send_auto",
+            )
+
+    # ۵) ساخت درخواست ارسال با فقط این یک مقصد
+    target = outbox.TargetIn(platform=target_platform, contact_id=target_contact_id)
+    request_id, created = await outbox.create_send_request(
+        pool,
+        idempotency_key=idempotency_key,
+        crm_identity_id=identity or f"single:{crm_person_id}",
+        message_text=message_text,
+        files=files,
+        targets=[target],
+        created_by="single_send",
+        queue_now=True,
+        tenant_id=tenant_id,
+    )
+
+    return {
+        "request_id": request_id,
+        "created": created,
+        "contact_name": contact_row["display_name"],
+        "platform": target_platform.value,
+        "phone": normalized_phone,
+        "view": await outbox.get_request_view(pool, request_id),
+    }
