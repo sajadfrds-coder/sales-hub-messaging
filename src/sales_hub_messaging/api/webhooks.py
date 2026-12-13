@@ -80,7 +80,14 @@ def build_webhook_router(pool: Any, settings: Settings) -> APIRouter:
             return {"ok": True, "ignored": "not_start"}
 
         ref_code = _extract_ref_code(text)
-        bound = await _bind_start(pool, tenant_id, channel, chat_id, ref_code)
+        try:
+            bound = await _bind_start(pool, tenant_id, channel, chat_id, ref_code)
+        except Exception:
+            logger.warning(
+                "webhook: _bind_start ناموفق (tenant=%s, chat_id=%s, ref=%s)",
+                tenant_id[:8], chat_id, ref_code or "-", exc_info=True,
+            )
+            bound = False
         await _send_welcome(pool, settings, tenant_id, channel, chat_id, bound)
         logger.info(
             "webhook start tenant=%s platform=%s ref=%s bound=%s",
@@ -135,11 +142,20 @@ def _extract_chat_and_text(update: dict[str, Any]) -> tuple[str | None, str | No
 
 
 def _extract_ref_code(text: str) -> str | None:
-    """``/start SH-1A2B3C4D`` → ``SH-1A2B3C4D`` (payload لینک استارت)."""
-    for prefix in _REF_PREFIXES:
-        if text.startswith(prefix):
-            payload = text[len(prefix):].strip().split()[0] if text[len(prefix):].strip() else ""
-            return payload.upper() or None
+    """``/start SH-1A2B3C4D`` → ``SH-1A2B3C4D`` (payload لینک استارت).
+
+    دو پیشوند پشتیبانی می‌شود:
+      * ``/start <ref>``        — پیام خصوصی/عمومی
+      * ``/start@BotName <ref>`` — فرمان گروهی تلگرام؛ نام بات باید رد شود
+        و ref_code از بخش دوم استخراج شود (نه نام بات).
+    """
+    if text.startswith("/start@"):
+        rest = text[len("/start@"):].split(None, 1)
+        payload = rest[1].strip().split()[0] if len(rest) > 1 and rest[1].strip() else ""
+        return payload.upper() or None
+    if text.startswith("/start "):
+        payload = text[len("/start "):].strip().split()[0] if text[len("/start "):].strip() else ""
+        return payload.upper() or None
     return None
 
 

@@ -82,6 +82,28 @@ class CrmSyncWorker:
     async def stop(self) -> None:
         self._stopping.set()
 
+    async def requeue_stuck_syncing(self, lease_s: int) -> int:
+        """ردیف‌های SYNCING که Worker آن‌ها در زمان lease پاسخ نداده → PENDING.
+
+        بدون این reaper، اگر Worker وسط _process کرش کند (OOM/redeploy)، ردیف
+        برای همیشه در SYNCING می‌ماند چون ایندکس‌ها فقط status='PENDING'
+        را پوشش می‌دهند. برخلاف send (که UNKNOWN می‌شود)، اینجا یادداشت ممکن
+        است ثبت‌نشده باشد، پس بازگرداندن به PENDING برای retry ایمن است.
+        """
+        async with self._pool.acquire() as conn:
+            result = await conn.execute(
+                """
+                UPDATE crm_activity_sync
+                SET status='PENDING', claimed_at=NULL, claimed_by=NULL,
+                    last_error=COALESCE(last_error, 'worker_lost'),
+                    updated_at=now()
+                WHERE status='SYNCING'
+                  AND claimed_at < now() - ($1 || ' seconds')::interval
+                """,
+                lease_s,
+            )
+            return int(result.split()[-1])
+
     # --------------------------------------------------------------------
 
     async def _claim(self) -> list[asyncpg.Record]:
@@ -97,13 +119,18 @@ class CrmSyncWorker:
         """
         if self._resolver is not None:
             return await self._resolver.get(str(row["tenant_id"]))
-        assert self._gateway is not None
+        if self._gateway is None:
+            raise CrmError(
+                "crm_not_configured",
+                "CRM پیکربندی نشده است (نه gateway سراسری و نه resolver چندمستأجری).",
+                transient=False,
+            )
         return self._gateway
 
     async def _process(self, row: asyncpg.Record) -> None:
-        payload: dict[str, Any] = _loads(row["payload"])
-        subject, content = render_business_note(payload)
         try:
+            payload: dict[str, Any] = _loads(row["payload"])
+            subject, content = render_business_note(payload)
             gateway = await self._resolve_gateway(row)
             crm_id = await gateway.save_business_note(
                 identity_id=row["crm_identity_id"],
@@ -113,7 +140,19 @@ class CrmSyncWorker:
             )
         except CrmError as exc:
             await self._on_error(row, exc)
-        else:
+            return
+        except Exception as exc:
+            # هر خطای غیرمنتظره نباید worker را بکشد؛ به‌عنوان خطای موقت ثبت
+            # و retry می‌شود تا ردیف در SYNCING گیر نماند.
+            logger.exception("crm-sync unexpected error target=%s", row["target_id"])
+            await self._on_error(
+                row, CrmError("crm_unexpected", str(exc)[:300], transient=True)
+            )
+            return
+        # مسیر موفقیت: crm_id قبل از UPDATE لاگ می‌شود تا اگر UPDATE شکست خورد،
+        # یادداشت در CRM ثبت‌شده اما ردیف در SYNCING بماند، قابل بازیابی باشد.
+        logger.info("crm synced target=%s crm_id=%s", row["target_id"], crm_id)
+        try:
             async with self._pool.acquire() as conn:
                 await conn.execute(
                     "UPDATE crm_activity_sync SET status='SYNCED', crm_note_id=$2, "
@@ -121,7 +160,11 @@ class CrmSyncWorker:
                     row["id"],
                     crm_id,
                 )
-            logger.info("crm synced target=%s crm_id=%s", row["target_id"], crm_id)
+        except Exception:
+            logger.exception(
+                "crm-sync: UPDATE SYNCED ناموفق (target=%s, crm_id=%s — در CRM ثبت شده)",
+                row["target_id"], crm_id,
+            )
 
     async def _on_error(self, row: asyncpg.Record, exc: CrmError) -> None:
         attempt, max_attempts = row["attempt_count"], row["max_attempts"]
