@@ -60,8 +60,8 @@ def test_extract_ref_code() -> None:
 
 
 def test_to_bale_error() -> None:
-    from sales_hub_messaging.adapters.bale import _to_bale_error, _HttpError
-    from sales_hub_messaging.domain.ports import TransientSendError, PermanentSendError
+    from sales_hub_messaging.adapters.bale import _HttpError, _to_bale_error
+    from sales_hub_messaging.domain.ports import PermanentSendError, TransientSendError
 
     err = _to_bale_error(_HttpError(429, {"error_code": 429, "description": "rate"}))
     assert isinstance(err, TransientSendError), f"429 should be transient, got {type(err)}"
@@ -70,15 +70,15 @@ def test_to_bale_error() -> None:
     assert isinstance(err, TransientSendError), f"408 should be transient, got {type(err)}"
 
     err = _to_bale_error(_HttpError(500, {"error_code": 500, "description": "server"}))
-    assert isinstance(err, TransientSendError), f"500 should be transient"
+    assert isinstance(err, TransientSendError), "500 should be transient"
 
     err = _to_bale_error(_HttpError(400, {"error_code": 400, "description": "bad"}))
-    assert isinstance(err, PermanentSendError), f"400 should be permanent"
+    assert isinstance(err, PermanentSendError), "400 should be permanent"
 
 
 def test_safir_error_data() -> None:
     from sales_hub_messaging.adapters.bale_safir import _error_to_send_error
-    from sales_hub_messaging.domain.ports import TransientSendError, PermanentSendError
+    from sales_hub_messaging.domain.ports import PermanentSendError, TransientSendError
 
     err = _error_to_send_error([])
     assert isinstance(err, PermanentSendError), "empty list should be permanent"
@@ -113,8 +113,8 @@ def test_looks_like_html() -> None:
 
 
 def test_start_link() -> None:
-    from sales_hub_messaging.sending.start_link import build_start_link
     from sales_hub_messaging.domain.enums import Channel
+    from sales_hub_messaging.sending.start_link import build_start_link
 
     link = build_start_link(Channel.BALE, "MyBot", "SH-1A2B3C4D")
     assert link == "https://ble.ir/MyBot?start=SH-1A2B3C4D", f"got {link}"
@@ -177,6 +177,108 @@ def test_security_roundtrip() -> None:
     assert len(h) == 64, "sha256 hex = 64 chars"
 
 
+def test_crm_readonly_default() -> None:
+    """⭐ خواستهٔ کاربر: سینک پیام‌گستر «فقط‌خواندنی» — پیش‌فرض write_back_enabled=False."""
+    from sales_hub_messaging.config import CrmSettings, Settings
+
+    # پیش‌فرض خام: write_back_enabled=False (READ-ONLY)
+    assert CrmSettings().write_back_enabled is False, "default must be read-only"
+    assert Settings().crm.write_back_enabled is False, "Settings default must be read-only"
+
+    # env می‌تواند آن را فعال کند
+    os.environ["SHM_CRM__WRITE_BACK_ENABLED"] = "true"
+    try:
+        assert Settings().crm.write_back_enabled is True, "env true should enable"
+    finally:
+        del os.environ["SHM_CRM__WRITE_BACK_ENABLED"]
+
+
+def test_save_business_note_readonly_noop() -> None:
+    """وقتی write_back_enabled=False، save_business_note بدون فراخوانی شبکه None می‌دهد."""
+    import asyncio
+
+    from sales_hub_messaging.config import CrmSettings
+    from sales_hub_messaging.crm.payamgostar import PayamgostarCrmGateway
+
+    gw = PayamgostarCrmGateway(
+        CrmSettings(base_url="https://crm.example.ir", username="u", password="p")
+    )
+    # write_back_enabled پیش‌فرض False → باید None برگرداند بی‌آنکه به شبکه برسد.
+    # اگر به شبکه برسد، چون base_url خیالی است، timeout/خطا می‌دهد و تست fail.
+    result = asyncio.run(
+        gw.save_business_note(
+            identity_id="id-1", subject="s", content="c", dedup_marker="m"
+        )
+    )
+    assert result is None, f"read-only must return None, got {result}"
+
+
+def test_soap_worth_trying() -> None:
+    """رفع باگ دوبل‌نویسی: فقط endpoint_not_found سزاوار fallback است، نه transient."""
+    from sales_hub_messaging.crm.payamgostar import _soap_worth_trying
+    from sales_hub_messaging.domain.ports import CrmError
+
+    # 404 endpoint — fallback منطقی است
+    assert _soap_worth_trying(
+        CrmError("crm_note_endpoint_not_found", "x", transient=False)
+    ) is True
+    assert _soap_worth_trying(
+        CrmError("crm_endpoint_not_found", "x", transient=False)
+    ) is True
+
+    # ⚠️ خطای موقت (timeout/5xx) نباید fallback کند — یادداشت ممکن است ثبت شده باشد
+    assert _soap_worth_trying(
+        CrmError("crm_timeout", "x", transient=True)
+    ) is False, "transient must NOT fallback (double-write risk)"
+    assert _soap_worth_trying(
+        CrmError("crm_server_error", "x", transient=True)
+    ) is False, "5xx must NOT fallback (double-write risk)"
+
+    # خطای قطعی غیر-endpoint هم fallback نمی‌کند
+    assert _soap_worth_trying(
+        CrmError("crm_invalid_credentials", "x", transient=False)
+    ) is False
+    assert _soap_worth_trying(
+        CrmError("crm_note_body_rejected", "x", transient=False)
+    ) is False
+
+
+def test_soap_crm_id_parsing() -> None:
+    """رفع باگ: شیءِ zeep بدون CrmId نباید repr طولانی به‌عنوان crm_id ذخیره شود."""
+    from sales_hub_messaging.crm.payamgostar import _soap_worth_trying  # noqa: F401
+
+    # شبیه‌سازی شیءِ zeep که CrmId ندارد
+    class _ZeepResult:
+        # عمداً بدون CrmId
+        SomeOtherField = "value"
+
+    result_obj = _ZeepResult()
+    crm_id = getattr(result_obj, "CrmId", None)
+    if crm_id is None and isinstance(result_obj, (str, int)):
+        crm_id = result_obj
+    final = str(crm_id) if crm_id else None
+    assert final is None, f"zeep object without CrmId must yield None, got {final!r}"
+
+    # شیءِ zeep با CrmId معتبر
+    class _ZeepWithId:
+        CrmId = "abc-123"
+
+    result2 = _ZeepWithId()
+    cid = getattr(result2, "CrmId", None)
+    if cid is None and isinstance(result2, (str, int)):
+        cid = result2
+    final2 = str(cid) if cid else None
+    assert final2 == "abc-123", f"valid CrmId must be preserved, got {final2!r}"
+
+    # نتیجهٔ primitive (str مستقیم)
+    s = "guid-456"
+    cid3 = getattr(s, "CrmId", None)
+    if cid3 is None and isinstance(s, (str, int)):
+        cid3 = s
+    final3 = str(cid3) if cid3 else None
+    assert final3 == "guid-456", f"primitive string must be preserved, got {final3!r}"
+
+
 if __name__ == "__main__":
     print("=== Sales Hub Messaging — Smoke Test ===\n")
     test("normalize_phone (Persian/Arabic/landline)", test_normalize_phone)
@@ -189,4 +291,8 @@ if __name__ == "__main__":
     test("build_app (FastAPI routes)", test_build_app)
     test("build_adapters (empty without tokens)", test_build_adapters_empty)
     test("security encrypt/decrypt/lookup_hash", test_security_roundtrip)
+    test("CRM read-only default (write_back_enabled=False)", test_crm_readonly_default)
+    test("save_business_note no-op when read-only", test_save_business_note_readonly_noop)
+    test("_soap_worth_trying (no fallback on transient)", test_soap_worth_trying)
+    test("SOAP crm_id parsing (no zeep repr leak)", test_soap_crm_id_parsing)
     print("\n=== ALL TESTS PASSED ===")

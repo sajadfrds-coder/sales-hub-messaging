@@ -98,7 +98,20 @@ class PayamgostarCrmGateway(CrmGateway):
         ``dedup_marker``: چون هم REST و هم SOAP ممکن است timeout بدهند درحالی‌که
         یادداشت «ثبت شده» است، نشانهٔ یکتا در انتهای Subject قرار می‌گیرد تا
         retryها نوتِ تکراری را قابل تشخیص بدهند.
+
+        ⭐ READ-ONLY: اگر ``write_back_enabled=False`` باشد (پیش‌فرض پروژه)،
+        این متد هیچ‌چیز در پیام‌گستر نمی‌نویسد و ``None`` برمی‌گرداند. این یک
+        «مهر ایمنی» است تا حتی اگر Worker یا کد دیگر مستقیماً فراخوانی کند،
+        هیچ نوشته‌ای در پیام‌گستر رخ ندهد.
         """
+        if not self._settings.write_back_enabled:
+            logger.info(
+                "save_business_note skipped — write_back_enabled=False (READ-ONLY) "
+                "identity=%s subject=%r",
+                identity_id,
+                subject[:60],
+            )
+            return None
         if dedup_marker:
             subject = _append_marker(subject, dedup_marker)
         code = crm_object_type_code or self._settings.crm_object_type_code
@@ -145,7 +158,14 @@ class PayamgostarCrmGateway(CrmGateway):
                 identityId=identity_id,
                 crmObjectTypeCode=code,
             )
-            crm_id = getattr(result, "CrmId", None) or result
+            # ⭐ رفع باگ: نسخهٔ قبلی ``or result`` بود که اگر CrmId روی شیءِ
+            # zeep نبود، کل شیء را به str می‌کرد و یک repr طولانیِ XML را
+            # به‌عنوان crm_note_id ذخیره می‌کرد. حالا فقط CrmId یا خودِ result
+            # در صورت primitive بودن (str/int) پذیرفته می‌شود؛ در غیر این صورت
+            # None (یادداشت ثبت شد ولی شناسه‌ای برنگشت).
+            crm_id = getattr(result, "CrmId", None)
+            if crm_id is None and isinstance(result, (str, int)):
+                crm_id = result
             return str(crm_id) if crm_id else None
 
         try:
@@ -202,16 +222,24 @@ class PayamgostarCrmGateway(CrmGateway):
         ⚠️ اگر خطای REST از جنس «اعتبار نادرست/قفل» باشد، SOAP هم با همان
         حساب شکست می‌خورد؛ بدون امتحان، همان خطای REST برمی‌گردد (رمزها در
         هر دو پروتکل یکی‌اند).
+
+        رفع باگ: نسخهٔ قبلی ``_rest.verify()`` را تا ۳ بار صدا می‌زد (auth +
+        ping + find_persons هر بار) که هم پرهزینه بود و هم می‌توانست باعث
+        قفل موقت حساب (403 — تلاش زیاد) شود. حالا نتیجهٔ اول یک‌بار محاسبه و
+        reused می‌شود.
         """
+        rest_detail = ""
         if self._rest is not None:
-            ok, detail = await self._rest.verify()
+            ok, rest_detail = await self._rest.verify()
             if ok:
-                return True, detail
+                return True, rest_detail
             if self._settings.api_mode == "rest":
-                return False, detail
-            if _is_credentials_error(detail):
-                return False, detail
-            logger.warning("تأیید REST ناموفق: %s — SOAP بررسی می‌شود", detail)
+                return False, rest_detail
+            if _is_credentials_error(rest_detail):
+                # خطای اعتبارسنجی پروتکل‌مستقل است؛ SOAP هم با همان رمز
+                # شکست می‌خورد — بی‌فایده امتحان نکنیم.
+                return False, rest_detail
+            logger.warning("تأیید REST ناموفق: %s — SOAP بررسی می‌شود", rest_detail)
         # SOAP (تنظیم صریح یا auto-fallback)
         soap_detail = await self._verify_soap()
         if soap_detail is not None:
@@ -220,11 +248,12 @@ class PayamgostarCrmGateway(CrmGateway):
                 return True, f"{soap_msg} (حالت SOAP — REST در دسترس نبود)"
             if self._rest is None:
                 return False, soap_msg
-            _, rest_detail = await self._rest.verify()
+            # reuse نتیجهٔ REST که بالا محاسبه شد — بدون فراخوانی مجدد.
             return False, f"REST: {rest_detail} | SOAP: {soap_msg}"
         # نه REST جواب داد و نه SOAP قابل امتحان بود
-        _, rest_detail = await self._rest.verify() if self._rest else (False, "")
-        return False, rest_detail or ("هیچ مسیر اتصالی پیکربندی نشده است (base_url یا wsdl_url).")
+        return False, rest_detail or (
+            "هیچ مسیر اتصالی پیکربندی نشده است (base_url یا wsdl_url)."
+        )
 
     async def _verify_soap(self) -> tuple[bool, str] | None:
         """تأیید SOAP — None یعنی SOAP قابل امتحان نیست (نشانی/وابستگی نبود)."""
@@ -302,13 +331,17 @@ class PayamgostarCrmGateway(CrmGateway):
 def _soap_worth_trying(exc: CrmError) -> bool:
     """کدام خطاهای REST «سزاوار» fallback به SOAP هستند؟
 
-    * خطای شبکه/timeout/5xx → شاید نصبِ REST در دسترس نیست؛ SOAP ارزش امتحان دارد.
-    * endpoint_not_found → نسخهٔ قدیمی؛ SOAP جایگزین منطقی است.
-    * اعتبارسنجی/401 → SOAP هم با همان رمز شکست می‌خورد؛ امتحان بی‌فایده.
+    ⚠️ رفع باگ دوبل‌نویسی: نسخهٔ قبلی روی هر خطای «موقت» (timeout/5xx) به SOAP
+    fallback می‌زد. ولی timeout به‌معنای «درخواست رفت، شاید یادداشت ثبت شد،
+    پاسخ گم شد» است — یعنی fallback به SOAP یک یادداشتِ تکراریِ دوم می‌ساخت
+    (دقیقاً همان باگ دوبل‌کسر SMS.ir، این‌بار در سمت CRM).
+
+    فقط خطای «مسیر وجود ندارد» (404 endpoint) سزاوار fallback است چون قطعی
+    نشان می‌دهد این endpoint روی این نصب نیست و SOAP جایگزین منطقی است.
+    خطای اعتبارسنجی/401 هم پروتکل‌مستقل است و در verify_connection جدا رد
+    می‌شود (اینجا کد قطعی غیر-404 هم fallback نمی‌شود).
     """
-    if not exc.transient:
-        return exc.code in ("crm_note_endpoint_not_found", "crm_endpoint_not_found")
-    return True
+    return exc.code in ("crm_note_endpoint_not_found", "crm_endpoint_not_found")
 
 
 def _is_credentials_error(detail: str) -> bool:

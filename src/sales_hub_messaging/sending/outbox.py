@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import secrets
 import uuid
 from collections.abc import Sequence
@@ -26,6 +27,8 @@ from sales_hub_messaging.domain.enums import (
     RequestStatus,
 )
 from sales_hub_messaging.tenancy.store import SYSTEM_TENANT_ID
+
+logger = logging.getLogger(__name__)
 
 
 class InvalidTargetError(ValueError):
@@ -439,9 +442,15 @@ async def finalize_item(
     external_message_id: str | None,
     error_class: str | None,
     error_code: str | None,
+    write_back_enabled: bool = True,
 ) -> None:
     """نهایی‌سازی آیتم (ACCEPTED/FAILED/UNKNOWN) و در صورت بسته‌شدن مقصد،
     ساخت ردیف «همگام‌سازی CRM» — دقیقاً یک‌بار برای هر مقصد (UNIQUE target_id).
+
+    ``write_back_enabled``: وقتی False باشد (پیش‌فرض پروژه: READ-ONLY از
+    پیام‌گستر)، وضعیت مقصد/درخواست همچنان به‌روز می‌شود ولی ردیفی در
+    ``crm_activity_sync`` درج نمی‌شود — یعنی هیچ یادداشتی در پیام‌گستر ثبت
+    نمی‌شود. صف CRM خالی می‌ماند و CrmSyncWorker در حالت no-op می‌نشیند.
     """
     async with pool.acquire() as conn, conn.transaction():
         # RETURNING target_id ذخیره می‌کند یک SELECT جداگانه (M7).
@@ -466,14 +475,22 @@ async def finalize_item(
             error_code,
         )
         if target_id is not None:
-            await _maybe_create_crm_sync(conn, target_id)
+            await _maybe_create_crm_sync(
+                conn, target_id, write_back_enabled=write_back_enabled
+            )
 
 
-async def _maybe_create_crm_sync(conn: asyncpg.Connection, target_id: str) -> None:
+async def _maybe_create_crm_sync(
+    conn: asyncpg.Connection, target_id: str, *, write_back_enabled: bool = True
+) -> None:
     """اگر همهٔ فایل‌های مقصد به وضعیت پایانی رسیده باشند، صف CRM ساخته می‌شود.
 
     ⚠️ قاعدهٔ طلایی (FR-036): این ردیف «نتیجهٔ ارسال» را ثبت می‌کند؛ اگر ثبت
     در پیام‌گستر خطا بدهد، فقط همین صف retry می‌شود و پیام مجدداً ارسال نمی‌شود.
+
+    ⭐ READ-ONLY: وقتی ``write_back_enabled=False`` است، بخش «درج در
+    crm_activity_sync» کاملاً حذف می‌شود (ولی به‌روزرسانی وضعیت مقصد/درخواست
+    همچنان انجام می‌شود تا درخواست به وضعیت پایانی COMPLETED/FAILED برسد).
     """
     # EXISTS به‌جای count(*) — در اولین تطابق short-circuit می‌کند (M8).
     has_open = await conn.fetchval(
@@ -567,6 +584,14 @@ async def _maybe_create_crm_sync(conn: asyncpg.Connection, target_id: str) -> No
     # ⚠️ target_id از fetchval به‌صورت uuid.UUID می‌آید (asyncpg)؛ str() لازم است
     # — باگ تاریخی: اسلایس مستقیم UUID با TypeError کل تراکنش finalize را
     # برمی‌گرداند و آیتم در SENDING می‌ماند (reaper آن را UNKNOWN می‌کند).
+    if not write_back_enabled:
+        # ⭐ READ-ONLY: هیچ یادداشتی در پیام‌گستر ثبت نمی‌شود؛ صف CRM خالی
+        # می‌ماند. وضعیت مقصد/درخواست بالا به‌روز شده و کافی است.
+        logger.info(
+            "crm write-back disabled — skip crm_activity_sync insert target=%s",
+            target_id,
+        )
+        return
     marker = f"SH:{str(target_id)[:8]}"
     await conn.execute(
         """
@@ -586,7 +611,9 @@ async def _maybe_create_crm_sync(conn: asyncpg.Connection, target_id: str) -> No
 # ------------------------------------------------------------------------------ reaper
 
 
-async def requeue_stuck_items(pool: asyncpg.Pool, lease_s: int) -> int:
+async def requeue_stuck_items(
+    pool: asyncpg.Pool, lease_s: int, *, write_back_enabled: bool = True
+) -> int:
     """آیتم‌های SENDING که Worker آن‌ها در زمان lease پاسخ نداده → UNKNOWN.
 
     چون نمی‌دانیم درخواست به API رسیده یا نه، محافظه‌کارانه UNKNOWN
@@ -605,11 +632,15 @@ async def requeue_stuck_items(pool: asyncpg.Pool, lease_s: int) -> int:
             lease_s,
         )
         for row in stuck:
-            await _maybe_create_crm_sync(conn, row["target_id"])
+            await _maybe_create_crm_sync(
+                conn, row["target_id"], write_back_enabled=write_back_enabled
+            )
         return len(stuck)
 
 
-async def cancel_items_for_revoked_contacts(pool: asyncpg.Pool) -> int:
+async def cancel_items_for_revoked_contacts(
+    pool: asyncpg.Pool, *, write_back_enabled: bool = True
+) -> int:
     """سپردن آیتم‌های PENDING مشتریانی که رضایتشان لغو شده → CANCELLED.
 
     پس از CANCELLED، اگر مقصد دیگر آیتمِ باز نداشته باشد، وضعیت target/request
@@ -635,7 +666,9 @@ async def cancel_items_for_revoked_contacts(pool: asyncpg.Pool) -> int:
             tid = str(row["target_id"])
             if tid not in seen:
                 seen.add(tid)
-                await _maybe_create_crm_sync(conn, tid)
+                await _maybe_create_crm_sync(
+                    conn, tid, write_back_enabled=write_back_enabled
+                )
         return len(affected)
 
 

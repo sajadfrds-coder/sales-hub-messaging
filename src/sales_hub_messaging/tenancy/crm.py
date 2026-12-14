@@ -58,6 +58,9 @@ class TenantCrmResolver:
                         note_endpoint=config.get("note_endpoint", ""),
                         person_type_key=config.get("person_type_key", "person"),
                         timeout_s=self._settings.crm.timeout_s,
+                        # ⭐ READ-ONLY پیش‌فرض سراسری به هر مستأجر نیز اعمال می‌شود؛
+                        # تنظیم per-tenant هنوز پیاده نشده (نیاز به ستون DB دارد).
+                        write_back_enabled=self._settings.crm.write_back_enabled,
                     )
                 )
             elif tenant_id == SYSTEM_TENANT_ID and (

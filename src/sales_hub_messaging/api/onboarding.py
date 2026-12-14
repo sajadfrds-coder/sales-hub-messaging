@@ -247,6 +247,9 @@ def build_onboarding_router(
                 note_endpoint=note_endpoint,
                 person_type_key=person_type_key,
                 timeout_s=settings.crm.timeout_s,
+                # verify فقط خواندن می‌زند؛ write_back_enabled در اینجا روی
+                # مقدار سراسری تنظیم می‌شود تا رفتار verify با runtime یکسان بماند.
+                write_back_enabled=settings.crm.write_back_enabled,
             )
         )
         try:

@@ -128,6 +128,27 @@ class CrmSyncWorker:
         return self._gateway
 
     async def _process(self, row: asyncpg.Record) -> None:
+        # ⭐ READ-ONLY: اگر write-back غیرفعال است، هیچ یادداشتی در پیام‌گستر
+        # ثبت نمی‌شود. ردیف‌های قدیمیِ صف (پیش از غیرفعال‌شدن) را با no-op
+        # تخلیه می‌کنیم تا صف خالی بماند و Worker بی‌کار ننشیند.
+        if not self._settings.crm.write_back_enabled:
+            logger.info(
+                "crm write-back disabled — drain stale sync row target=%s (no-op)",
+                row["target_id"],
+            )
+            try:
+                async with self._pool.acquire() as conn:
+                    await conn.execute(
+                        "UPDATE crm_activity_sync SET status='SYNCED', "
+                        "crm_note_id=NULL, done_at=now(), last_error=NULL, "
+                        "updated_at=now() WHERE id=$1",
+                        row["id"],
+                    )
+            except Exception:
+                logger.exception(
+                    "crm-sync: no-op drain UPDATE ناموفق target=%s", row["target_id"]
+                )
+            return
         try:
             payload: dict[str, Any] = _loads(row["payload"])
             subject, content = render_business_note(payload)

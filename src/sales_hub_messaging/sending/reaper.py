@@ -15,9 +15,15 @@ from sales_hub_messaging.sending import outbox
 logger = logging.getLogger(__name__)
 
 
-async def sweep(pool: asyncpg.Pool, lease_s: int) -> dict[str, int]:
-    stuck = await outbox.requeue_stuck_items(pool, lease_s)
-    cancelled = await outbox.cancel_items_for_revoked_contacts(pool)
+async def sweep(
+    pool: asyncpg.Pool, lease_s: int, *, write_back_enabled: bool = True
+) -> dict[str, int]:
+    stuck = await outbox.requeue_stuck_items(
+        pool, lease_s, write_back_enabled=write_back_enabled
+    )
+    cancelled = await outbox.cancel_items_for_revoked_contacts(
+        pool, write_back_enabled=write_back_enabled
+    )
     if stuck or cancelled:
         logger.warning("reaper: unknown=%s cancelled=%s", stuck, cancelled)
     return {"unknown": stuck, "cancelled": cancelled}

@@ -85,6 +85,17 @@ async def _cmd_crm_sync_worker(args: argparse.Namespace) -> None:
             file=sys.stderr,
         )
         sys.exit(2)
+    if not settings.crm.write_back_enabled:
+        # ⭐ READ-ONLY: صف crm_activity_sync خالی می‌ماند چون outbox هیچ ردیفی
+        # درج نمی‌کند. Worker بی‌خطر بالا می‌آید و در صورت وجود ردیف‌های قدیمی
+        # (پیش از غیرفعال‌شدن write-back) آن‌ها را با no-op تخلیه می‌کند.
+        print(
+            "⚠️  write_back_enabled=False → سینک پیام‌گستر «فقط‌خواندنی» است؛ "
+            "هیچ یادداشتی در پیام‌گستر ثبت نمی‌شود. crm-sync-worker در حالت "
+            "no-op می‌نشیند و صرفاً ردیف‌های قدیمیِ صف را (در صورت وجود) تخلیه "
+            "می‌کند. برای فعال‌سازی ثبت سابقه: SHM_CRM__WRITE_BACK_ENABLED=true",
+            file=sys.stderr,
+        )
     worker = CrmSyncWorker(pool, gateway, settings, resolver=resolver)
     try:
         await worker.run_forever()
@@ -100,7 +111,11 @@ async def _cmd_reaper(_args: argparse.Namespace) -> None:
     pool = await db_mod.create_pool(settings.database.url)
     try:
         while True:
-            result = await sweep(pool, settings.worker.sending_lease_s)
+            result = await sweep(
+                pool,
+                settings.worker.sending_lease_s,
+                write_back_enabled=settings.crm.write_back_enabled,
+            )
             stuck_crm = await sweep_crm_sync(pool, settings.worker.sending_lease_s)
             if stuck_crm:
                 result["crm_stuck"] = stuck_crm

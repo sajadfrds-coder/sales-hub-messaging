@@ -145,6 +145,14 @@ class CrmSettings(BaseModel):
     شما مسیر دیگری دارد اینجا تنظیم کنید.
 
     person_type_key: مقدار TypeKey سرویس person/find (پیش‌فرض «person»).
+
+    write_back_enabled: ⭐ خواستهٔ کاربر: «سینک با پیام‌گستر فقط خواندنی باشد».
+      * False (پیش‌فرض) → فقط «خواندن» از پیام‌گستر (اشخاص/مخاطبین → crm_contacts).
+        هیچ یادداشت BusinessNote در پیام‌گستر ثبت نمی‌شود؛ صف crm_activity_sync
+        خالی می‌ماند و CrmSyncWorker در حالت no-op می‌نشیند. ارسال‌ها به‌طور
+        عادی نهایی می‌شوند؛ فقط «ثبت سابقهٔ ارسال در CRM» لغو می‌شود.
+      * True → رفتار کامل (legacy): پس از هر ارسال، نتیجه در پروندهٔ هویتِ
+        مشتری در پیام‌گستر ثبت می‌شود (از طریق CrmSyncWorker + صف).
     """
 
     base_url: str = ""
@@ -157,6 +165,8 @@ class CrmSettings(BaseModel):
     note_endpoint: str = ""
     person_type_key: str = "person"
     timeout_s: float = 30.0
+    # ⭐ READ-ONLY پیش‌فرض: هیچ یادداشتی در پیام‌گستر ثبت نمی‌شود.
+    write_back_enabled: bool = False
 
 
 class SmsIrSettings(_StartLinkMixin):
