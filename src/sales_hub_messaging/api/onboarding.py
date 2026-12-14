@@ -383,6 +383,50 @@ def build_onboarding_router(
             response.status_code = status.HTTP_200_OK
         return result
 
+    # -------------------------------- مستأجر: ارسال به یک مخاطب خاص
+
+    @router.post(
+        "/me/send-single",
+        status_code=202,
+        summary="ارسال پیام به یک مخاطب خاص با crm_person_id (رفع باگ «همیشه به یک نفر»)",
+    )
+    async def send_single(
+        body: dict[str, Any],
+        response: Response,
+        idempotency_key: str = Header(alias="Idempotency-Key"),
+        tenant: Tenant = Depends(require_tenant),
+    ) -> dict[str, Any]:
+        crm_person_id = str(body.get("crm_person_id") or "").strip()
+        message_text = str(body.get("message_text") or "").strip()
+        if not crm_person_id:
+            raise HTTPException(422, "crm_person_id الزامی است")
+        if not message_text:
+            raise HTTPException(422, "message_text الزامی است")
+        auto_consent = bool(body.get("auto_consent", False))
+        try:
+            bot_channel = Channel(str(body.get("bot_platform") or "bale"))
+            sms_channel = Channel(str(body.get("sms_platform") or "bale_safir"))
+        except ValueError as exc:
+            raise HTTPException(422, f"platform نامعتبر: {exc}") from exc
+        try:
+            result = await campaign.send_to_single_contact(
+                pool,
+                tenant_id=tenant.id,
+                idempotency_key=f"{tenant.id}:{idempotency_key}",
+                crm_person_id=crm_person_id,
+                message_text=message_text,
+                bot_channel=bot_channel,
+                sms_channel=sms_channel,
+                auto_consent=auto_consent,
+            )
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except outbox.InvalidTargetError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        if not result["created"]:
+            response.status_code = status.HTTP_200_OK
+        return result
+
     # -------------------------------- مستأجر: وب‌هوک استارت ربات
 
     @router.post(
@@ -460,9 +504,15 @@ def build_onboarding_router(
         handle = str(body.get("handle") or "").strip()
         if not handle:
             raise HTTPException(422, "handle الزامی است")
+        crm_identity_id_raw = body.get("crm_identity_id")
+        if crm_identity_id_raw is None:
+            raise HTTPException(422, "crm_identity_id الزامی است")
+        crm_identity_id = str(crm_identity_id_raw).strip()
+        if not crm_identity_id:
+            raise HTTPException(422, "crm_identity_id نمی‌تواند خالی باشد")
         contact_id = await outbox.register_contact(
             pool,
-            crm_identity_id=str(body["crm_identity_id"]),
+            crm_identity_id=crm_identity_id,
             platform=platform,
             handle=handle,
             handle_type=body.get("handle_type") or _default_handle_type(platform),
