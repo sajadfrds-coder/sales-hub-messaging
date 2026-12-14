@@ -2,7 +2,7 @@
 
 هر مستأگر سرور پیام‌گستر خودش را وارد می‌کند (WSDL + حساب سرویس). این
 ماژول در ``CrmSyncWorker`` برای هر ردیف صف، گیت‌وی مربوط به «همان مستأجر»
-را می‌سازد/کش می‌کند. اگر مستأگر CRM ثبت نکرده باشد و CRM سراسری هم
+را می‌سازد/کش می‌کند. اگر مستأجر CRM ثبت نکرده باشد و CRM سراسری هم
 پیکربندی نشده باشد، خطا به‌عنوان NEEDS_REVIEW ثبت می‌شود — نه retry بی‌پایان.
 
 ⚠️ قاعدهٔ طلایی حفظ می‌شود: خطای CRM هرگز باعث ارسال مجدد پیام نمی‌شود؛
@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 
 import asyncpg
@@ -31,45 +32,62 @@ class TenantCrmResolver:
         self._pool = pool
         self._settings = settings
         self._cache: dict[str, CrmGateway] = {}
+        self._locks: dict[str, asyncio.Lock] = {}
 
     async def get(self, tenant_id: str) -> CrmGateway:
         """گیت‌وی CRM مستأجر؛ نبود پیکربندی = CrmError قطعی (NEEDS_REVIEW)."""
         gateway = self._cache.get(tenant_id)
         if gateway is not None:
             return gateway
-        config = await store.get_crm_config(self._pool, tenant_id)
-        if config is not None:
-            gateway = PayamgostarCrmGateway(
-                CrmSettings(
-                    base_url=config.get("base_url", ""),
-                    wsdl_url=config.get("wsdl_url", ""),
-                    username=config["username"],
-                    password=config["password"],
-                    crm_object_type_code=config["crm_object_type_code"],
-                    api_mode=config.get("api_mode", "auto"),
-                    verify_ssl=config.get("verify_ssl", True),
-                    note_endpoint=config.get("note_endpoint", ""),
-                    person_type_key=config.get("person_type_key", "person"),
-                    timeout_s=self._settings.crm.timeout_s,
+        lock = self._locks.setdefault(tenant_id, asyncio.Lock())
+        async with lock:
+            gateway = self._cache.get(tenant_id)  # double-check under lock
+            if gateway is not None:
+                return gateway
+            config = await store.get_crm_config(self._pool, tenant_id)
+            if config is not None:
+                gateway = PayamgostarCrmGateway(
+                    CrmSettings(
+                        base_url=config.get("base_url", ""),
+                        wsdl_url=config.get("wsdl_url", ""),
+                        username=config["username"],
+                        password=config["password"],
+                        crm_object_type_code=config["crm_object_type_code"],
+                        api_mode=config.get("api_mode", "auto"),
+                        verify_ssl=config.get("verify_ssl", True),
+                        note_endpoint=config.get("note_endpoint", ""),
+                        person_type_key=config.get("person_type_key", "person"),
+                        timeout_s=self._settings.crm.timeout_s,
+                    )
                 )
-            )
-        elif tenant_id == SYSTEM_TENANT_ID and (
-            self._settings.crm.base_url or self._settings.crm.wsdl_url
-        ):
-            # استقرار تک‌کاربره: CRM سراسری از Settings (سازگاری رو به عقب)
-            gateway = PayamgostarCrmGateway(self._settings.crm)
-        else:
-            raise CrmError(
-                "crm_not_configured",
-                f"مستأجر {tenant_id[:8]} پیکربندی CRM ثبت نکرده است؛ "
-                "از پنل/API (PUT /api/v1/me/crm-config) ثبت و verify کنید.",
-                transient=False,
-            )
-        self._cache[tenant_id] = gateway
-        return gateway
+            elif tenant_id == SYSTEM_TENANT_ID and (
+                self._settings.crm.base_url or self._settings.crm.wsdl_url
+            ):
+                gateway = PayamgostarCrmGateway(self._settings.crm)
+            else:
+                raise CrmError(
+                    "crm_not_configured",
+                    f"مستأجر {tenant_id[:8]} پیکربندی CRM ثبت نکرده است؛ "
+                    "از پنل/API (PUT /api/v1/me/crm-config) ثبت و verify کنید.",
+                    transient=False,
+                )
+            self._cache[tenant_id] = gateway
+            return gateway
 
     async def invalidate(self, tenant_id: str) -> None:
-        self._cache.pop(tenant_id, None)
+        gateway = self._cache.pop(tenant_id, None)
+        self._locks.pop(tenant_id, None)
+        if gateway is not None:
+            try:
+                await gateway.close()
+            except Exception:
+                logger.warning("بستن گیت‌وی CRM invalidated ناموفق بود", exc_info=True)
 
     async def close_all(self) -> None:
+        for gateway in list(self._cache.values()):
+            try:
+                await gateway.close()
+            except Exception:
+                logger.warning("بستن گیت‌وی CRM ناموفق بود", exc_info=True)
         self._cache.clear()
+        self._locks.clear()
