@@ -54,6 +54,10 @@ _PHONE_RE = re.compile(r"^989\d{9}$")  # موبایل ایران: 98 + 9 + 9 ر�
 
 FILE_ID_CACHE_MAX = 128  # سقف کش file_id (رفع باگ بی‌سقف بودن حافظهٔ worker)
 
+_PERSIAN_DIGITS = "۰۱۲۳۴۵۶۷۸۹"
+_ARABIC_DIGITS = "٠١٢٣٤٥٦٧٨٩"
+_DIGIT_TRANS = str.maketrans(_PERSIAN_DIGITS + _ARABIC_DIGITS, "0123456789" * 2)
+
 _ERROR_NAMES: dict[int, str] = {
     2: "InternalServerError",
     3: "RateLimitExceeded",
@@ -76,11 +80,7 @@ def normalize_phone(raw: str) -> str:
     رفع باگ: ارقام فارسی (۰۹۱۲…) و عربی (٠٩١٢…) هم پذیرفته می‌شوند — CRM
     پیام‌گستر ممکن است شماره‌ها را با ارقام فارسی ذخیره کرده باشد.
     """
-    # نرمال‌سازی ارقام فارسی/عربی به لاتین
-    persian_digits = "۰۱۲۳۴۵۶۷۸۹"
-    arabic_digits = "٠١٢٣٤٥٦٧٨٩"
-    trans = str.maketrans(persian_digits + arabic_digits, "0123456789" * 2)
-    text = str(raw).translate(trans)
+    text = str(raw).translate(_DIGIT_TRANS)
     digits = re.sub(r"\D", "", text)
     if digits.startswith("0098"):
         digits = "98" + digits[4:]
@@ -135,9 +135,9 @@ class BaleSafirAdapter(MessagingAdapter, BaseHttpAdapter):
             body = await self._send_message(
                 phone, message, idempotency_key=idempotency_key
             )
+            return self._result(body)
         except UnknownSendError as exc:
             raise _maybe_safe_replay(exc, idempotency_key) from exc
-        return self._result(body)
 
     async def send_document(
         self, to: str, file_path: Path, caption: str = "", *, idempotency_key: str | None = None
@@ -185,9 +185,9 @@ class BaleSafirAdapter(MessagingAdapter, BaseHttpAdapter):
                 message["parse_mode"] = "HTML"
         try:
             body = await self._send_message(phone, message, idempotency_key=idempotency_key)
+            return self._result(body, file_id=file_id)
         except UnknownSendError as exc:
             raise _maybe_safe_replay(exc, idempotency_key) from exc
-        return self._result(body, file_id=file_id)
 
     async def health_check(self) -> bool:
         """سفیر متد getMe ندارد؛ فقط اعتبار پیکربندی چک می‌شود.
