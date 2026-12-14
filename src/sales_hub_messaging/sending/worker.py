@@ -148,20 +148,37 @@ class SendWorker:
         items = await outbox.claim_due_items(
             self._pool, channels, self._worker_id, self._settings.worker.batch_size
         )
-        for item in items:
-            await self._process_item(item)
+        if not items:
+            return 0
+        # پردازش همزمان آیتم‌ها — قفل _pace به تفکیک (مستأجر، کانال) ارسال را
+        # سریال می‌کند؛ آیتم‌های کانال‌ها/مستأجران مختلف همزمان پردازش می‌شوند.
+        results = await asyncio.gather(
+            *(self._process_item(item) for item in items),
+            return_exceptions=True,
+        )
+        for item, res in zip(items, results, strict=False):
+            if isinstance(res, Exception):
+                if isinstance(res, (PermanentSendError, TransientSendError, UnknownSendError)):
+                    logger.error("SendError unhandled in _process_item ref=%s: %r",
+                                 item.get("ref_code"), res)
+                else:
+                    logger.exception(
+                        "خطای غیرمنتظره در gather ref=%s", item.get("ref_code"), exc_info=res
+                    )
         return len(items)
 
     async def _process_item(self, item: dict[str, Any] | asyncpg.Record) -> None:
-        channel = Channel(item["platform"])
-        tenant_id = str(item["tenant_id"]) if "tenant_id" in item else ""
-        adapter = await self._provider.get(tenant_id, channel)
         started = datetime.now(UTC)
         t0 = time.monotonic()
 
         try:
-            await self._pace(tenant_id, channel, adapter)
+            channel = Channel(item["platform"])
+            tenant_id = str(item["tenant_id"]) if "tenant_id" in item else ""
+            adapter = await self._provider.get(tenant_id, channel)
+            # handle را قبل از _pace decrypt می‌کنیم تا فاصلهٔ ضداسپم per-recipient
+            # اعمال شود (CONTACT_MIN_GAP_S بین دو پیام به یک گیرنده).
             handle = security.decrypt(item["handle_encrypted"])
+            await self._pace(tenant_id, channel, adapter, handle)
             caption = item["caption"] or ""
             if needs_start_link(item):
                 bot_username = await self._bot_username(tenant_id, channel)
@@ -284,19 +301,41 @@ class SendWorker:
             delay = max(delay, float(retry_after_s) + 1)
         return delay
 
-    async def _pace(self, tenant_id: str, channel: Channel, adapter: MessagingAdapter) -> None:
-        key = (tenant_id, channel)
-        lock = self._channel_locks.setdefault(key, asyncio.Lock())
+    async def _pace(
+        self, tenant_id: str, channel: Channel, adapter: MessagingAdapter,
+        handle: str | None = None,
+    ) -> None:
+        """کنترل نرخ: قفل (مستأجر، کانال) + حداقل فاصله بین دو ارسال.
+
+        کلید نرخ به تفکیک مستأجر است: نرخ ارسال یک مستأجر هرگز سهمیه/نرخ
+        مستأجر دیگر را قفل نمی‌کند. min_interval هر آداپتور از پیکربندی
+        «خودِ همان مستأجر» می‌آید؛ fallback پیش‌فرض سراسری Settings است.
+
+        ⭐ فاصلهٔ ضداسپم per-recipient (CONTACT_MIN_GAP_S): بین دو پیام به
+        «یک گیرنده» حداقل ۲ ثانیه فاصله تا بله/SMS.ir اسپم تشخیص ندهد.
+        """
+        ch_key = (tenant_id, channel)
+        lock = self._channel_locks.setdefault(ch_key, asyncio.Lock())
         min_interval = float(
             getattr(adapter, "min_interval_s", None) or self._min_interval(channel)
         )
         async with lock:
             now = time.monotonic()
-            last = self._last_send.get(key)
-            wait = max(0.0, (last + min_interval) - now) if last else 0.0
+            # فاصله per-channel
+            last_ch = self._last_send.get(ch_key)
+            wait = max(0.0, (last_ch + min_interval) - now) if last_ch else 0.0
+            # فاصله per-recipient (ضداسپم)
+            if handle:
+                contact_key = (tenant_id, channel, handle)
+                last_contact = self._last_send.get(contact_key)
+                if last_contact:
+                    wait = max(wait, (last_contact + CONTACT_MIN_GAP_S) - now)
             if wait > 0:
                 await asyncio.sleep(wait)
-            self._last_send[key] = time.monotonic()
+            now_after_sleep = time.monotonic()
+            self._last_send[ch_key] = now_after_sleep
+            if handle:
+                self._last_send[(tenant_id, channel, handle)] = now_after_sleep
 
     def _min_interval(self, channel: Channel) -> float:
         s = self._settings
@@ -331,11 +370,12 @@ class SendWorker:
                     username = await get_bot_username(self._pool, tenant_id, Channel.BALE)
             except Exception:
                 logger.warning("خواندن bot_username ناموفق بود", exc_info=True)
+                return None  # cache نشود؛ retry بعدی
         else:
             username = self._static_bot_username(channel)
             if not username and channel in (Channel.BALE_SAFIR, Channel.SMSIR):
                 username = self._static_bot_username(Channel.BALE)
-        self._bot_usernames[key] = username
+            self._bot_usernames[key] = username
         return username
 
     def _static_bot_username(self, channel: Channel) -> str | None:
