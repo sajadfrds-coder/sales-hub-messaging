@@ -130,10 +130,12 @@ def build_app(settings: Settings | None = None) -> FastAPI:
     ) -> dict[str, Any]:
         try:
             platform = Channel(body["platform"])
-            crm_identity_id = str(body["crm_identity_id"])
-            handle = str(body["handle"]).strip()
         except (KeyError, ValueError, TypeError) as exc:
             raise HTTPException(422, f"بدنهٔ درخواست نامعتبر: {exc}") from exc
+        crm_identity_id = str(body.get("crm_identity_id") or "")
+        handle = str(body.get("handle") or "").strip()
+        if not handle:
+            raise HTTPException(422, "handle الزامی است")
         tenant_id = (
             str(body.get("tenant_id") or requester.tenant_id)
             if requester.admin
@@ -146,7 +148,7 @@ def build_app(settings: Settings | None = None) -> FastAPI:
             handle=handle,
             handle_type=body.get("handle_type") or _default_handle_type(platform),
             source=body.get("source", "crm_import"),
-            verify=bool(body.get("verify", False)),
+            verify=_as_bool(body.get("verify", False)),
             tenant_id=tenant_id,
         )
         return {"contact_id": contact_id}
@@ -158,7 +160,7 @@ def build_app(settings: Settings | None = None) -> FastAPI:
         try:
             event = ConsentEventType(body["action"])
         except (KeyError, ValueError) as exc:
-            raise HTTPException(422, "action باید grant|revoke|started|block باشد") from exc
+            raise HTTPException(422, "action باید GRANTED|REVOKED|STARTED|BLOCKED باشد") from exc
         await outbox.record_consent(app.state.pool, contact_id, event, body.get("source"))
         return {"contact_id": contact_id, "consent": event.value}
 
@@ -200,11 +202,11 @@ def build_app(settings: Settings | None = None) -> FastAPI:
             request_id, created = await outbox.create_send_request(
                 app.state.pool,
                 idempotency_key=scoped_key,
-                crm_identity_id=body.get("crm_identity_id", ""),
-                message_text=body.get("message_text", ""),
+                crm_identity_id=str(body.get("crm_identity_id") or ""),
+                message_text=str(body.get("message_text") or ""),
                 files=files,
                 targets=targets,
-                created_by=body.get("created_by", "unknown"),
+                created_by=str(body.get("created_by") or "unknown"),
                 crm_opportunity_id=body.get("crm_opportunity_id"),
                 queue_now=True,
                 tenant_id=requester.tenant_id,
@@ -305,6 +307,17 @@ async def _view_or_404(app: FastAPI, request_id: str) -> dict[str, Any]:
     return view
 
 
+def _as_bool(value: Any) -> bool:
+    """پارس امن bool — bool("false") == True را برطرف می‌کند."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    return False
+
+
 def _default_handle_type(platform: Channel) -> str:
     return {
         Channel.BALE_SAFIR: "phone",
@@ -329,9 +342,6 @@ _CAMPAIGN_EXAMPLE = """
   "dry_run": false,
   "created_by": "operator-1"
 }
-
-routing.mode: auto | bot_only | sms_only
-routing.sms_platform: bale_safir | smsir | telegram_user
 """
 
 _EXAMPLE = """
