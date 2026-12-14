@@ -81,8 +81,13 @@ async def register_contact(
             VALUES ($1, $2, $3, $4, $5, $6, $7,
                     CASE WHEN $6 = 'VERIFIED' THEN now() END, $8)
             ON CONFLICT (tenant_id, platform, handle_hash) DO UPDATE
-                SET crm_identity_id = EXCLUDED.crm_identity_id,
-                    status = EXCLUDED.status,
+                SET crm_identity_id = COALESCE(
+                        NULLIF(customer_messenger_contacts.crm_identity_id, ''),
+                        EXCLUDED.crm_identity_id
+                    ),
+                    status = CASE WHEN customer_messenger_contacts.status = 'BLOCKED'
+                                  THEN customer_messenger_contacts.status
+                                  ELSE EXCLUDED.status END,
                     verified_at = COALESCE(customer_messenger_contacts.verified_at,
                                            EXCLUDED.verified_at),
                     updated_at = now()
@@ -439,7 +444,8 @@ async def finalize_item(
     ساخت ردیف «همگام‌سازی CRM» — دقیقاً یک‌بار برای هر مقصد (UNIQUE target_id).
     """
     async with pool.acquire() as conn, conn.transaction():
-        await conn.execute(
+        # RETURNING target_id ذخیره می‌کند یک SELECT جداگانه (M7).
+        target_id = await conn.fetchval(
             """
             UPDATE send_target_items
             SET status = $2,
@@ -451,6 +457,7 @@ async def finalize_item(
                 last_error_code = $5,
                 updated_at = now()
             WHERE id = $1
+            RETURNING target_id
             """,
             sti_id,
             status.value,
@@ -458,10 +465,8 @@ async def finalize_item(
             error_class,
             error_code,
         )
-        target_id = await conn.fetchval(
-            "SELECT target_id FROM send_target_items WHERE id=$1", sti_id
-        )
-        await _maybe_create_crm_sync(conn, target_id)
+        if target_id is not None:
+            await _maybe_create_crm_sync(conn, target_id)
 
 
 async def _maybe_create_crm_sync(conn: asyncpg.Connection, target_id: str) -> None:
@@ -470,12 +475,13 @@ async def _maybe_create_crm_sync(conn: asyncpg.Connection, target_id: str) -> No
     ⚠️ قاعدهٔ طلایی (FR-036): این ردیف «نتیجهٔ ارسال» را ثبت می‌کند؛ اگر ثبت
     در پیام‌گستر خطا بدهد، فقط همین صف retry می‌شود و پیام مجدداً ارسال نمی‌شود.
     """
-    open_items = await conn.fetchval(
-        "SELECT count(*) FROM send_target_items "
-        "WHERE target_id=$1 AND status IN ('PENDING','SENDING')",
+    # EXISTS به‌جای count(*) — در اولین تطابق short-circuit می‌کند (M8).
+    has_open = await conn.fetchval(
+        "SELECT EXISTS (SELECT 1 FROM send_target_items "
+        "WHERE target_id=$1 AND status IN ('PENDING','SENDING'))",
         target_id,
     )
-    if open_items:
+    if has_open:
         return
 
     info = await conn.fetchrow(
@@ -525,7 +531,8 @@ async def _maybe_create_crm_sync(conn: asyncpg.Connection, target_id: str) -> No
         request_status = RequestStatus.COMPLETED.value
     elif any(s == "COMPLETED" for s in statuses):
         request_status = RequestStatus.PARTIAL.value
-    elif any(s == "UNKNOWN" for s in statuses):
+    elif any(s == "UNKNOWN" for s in statuses) or any(
+            s in ("PENDING", "PROCESSING") for s in statuses):
         request_status = RequestStatus.PROCESSING.value
     else:
         request_status = RequestStatus.FAILED.value
@@ -603,9 +610,13 @@ async def requeue_stuck_items(pool: asyncpg.Pool, lease_s: int) -> int:
 
 
 async def cancel_items_for_revoked_contacts(pool: asyncpg.Pool) -> int:
-    """سپردن آیتم‌های PENDING مشتریانی که رضایتشان لغو شده → CANCELLED."""
-    async with pool.acquire() as conn:
-        result = await conn.execute(
+    """سپردن آیتم‌های PENDING مشتریانی که رضایتشان لغو شده → CANCELLED.
+
+    پس از CANCELLED، اگر مقصد دیگر آیتمِ باز نداشته باشد، وضعیت target/request
+    و صف CRM sync به‌روز می‌شود تا درخواست به وضعیت پایانی برسد.
+    """
+    async with pool.acquire() as conn, conn.transaction():
+        affected = await conn.fetch(
             """
             UPDATE send_target_items sti
             SET status='CANCELLED', finalized_at=now(),
@@ -614,10 +625,18 @@ async def cancel_items_for_revoked_contacts(pool: asyncpg.Pool) -> int:
             FROM send_request_targets t, customer_messenger_contacts c
             WHERE sti.target_id = t.id AND c.id = t.contact_id
               AND sti.status = 'PENDING'
-              AND (c.consent_status <> 'GRANTED' OR c.status <> 'VERIFIED')
+              AND (c.consent_status IS DISTINCT FROM 'GRANTED'
+                OR c.status IS DISTINCT FROM 'VERIFIED')
+            RETURNING sti.target_id
             """
         )
-        return int(result.split()[-1])
+        seen: set[str] = set()
+        for row in affected:
+            tid = str(row["target_id"])
+            if tid not in seen:
+                seen.add(tid)
+                await _maybe_create_crm_sync(conn, tid)
+        return len(affected)
 
 
 # ------------------------------------------------------------------------------ reads
