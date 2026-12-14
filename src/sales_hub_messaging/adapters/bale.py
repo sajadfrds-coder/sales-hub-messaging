@@ -235,8 +235,10 @@ class BaleAdapter(MessagingAdapter, BaseHttpAdapter):
                 )
             except _HttpError as exc:
                 raise _to_bale_error(exc) from exc
-        result = body.get("result") or {}
-        document = result.get("document") or {}
+        result = body.get("result")
+        result = result if isinstance(result, dict) else {}
+        document = result.get("document")
+        document = document if isinstance(document, dict) else {}
         file_id = document.get("file_id")
         if not file_id:
             raise PermanentSendError(
@@ -284,7 +286,10 @@ class BaleAdapter(MessagingAdapter, BaseHttpAdapter):
         """
         if not body.get("ok"):
             raise _body_error(body)
-        result = body.get("result") or {}
+        raw_result = body.get("result")
+        # ⭐ گارد غیر-dict: پاسخ ممال/پروکسی ممکن است result را به‌صورت لیست/رشته
+        # برگرداند؛ ``.get`` روی غیر-dict کرش می‌کرد و worker سقوط می‌کرد.
+        result = raw_result if isinstance(raw_result, dict) else {}
         message_id = result.get("message_id")
         if not message_id:
             raise UnknownSendError(

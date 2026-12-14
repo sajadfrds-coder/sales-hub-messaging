@@ -34,6 +34,7 @@ except ImportError as exc:  # pragma: no cover
         "pip install 'sales-hub-messaging[telegram-user]'"
     ) from exc
 
+from sales_hub_messaging.adapters.http_base import stat_document
 from sales_hub_messaging.config import TelegramUserSettings
 from sales_hub_messaging.domain.enums import Channel
 from sales_hub_messaging.domain.ports import (
@@ -109,7 +110,10 @@ class TelegramUserAdapter(MessagingAdapter):
         self, to: str, file_path: Path, caption: str = "", *,
         idempotency_key: str | None = None,
     ) -> AdapterResult:
-        self.capabilities.check_document_size(file_path.stat().st_size)
+        # ⭐ stat_document پیش از try: FileNotFoundError → PermanentSendError
+        # (storage_file_missing) نه UnknownSendError که reconcile را آلوده کند.
+        size_bytes = stat_document(file_path)
+        self.capabilities.check_document_size(size_bytes)
         try:
             message = await self._client.send_file(
                 to, file_path, caption=caption, force_document=True
@@ -145,7 +149,12 @@ class TelegramUserAdapter(MessagingAdapter):
                 return False, "session معتبر نیست؛ رشتهٔ StringSession دوباره ساخته شود"
         except Exception as exc:  # noqa: BLE001
             return False, f"بررسی session ناموفق: {exc}"
-        me = await self._client.get_me()
+        try:
+            me = await self._client.get_me()
+        except Exception as exc:  # noqa: BLE001
+            # ⭐ get_me بیرون از بلاک‌های try قبلی بود و خطای شبکه/RPC آن قرارداد
+            # (bool, str) را نقض می‌کرد و به‌عنوان 500 خاموش سقوط می‌کرد.
+            return False, f"get_me ناموفق: {exc}"
         who = getattr(me, "username", None) or getattr(me, "first_name", None) or "?"
         return True, f"session معتبر است (حساب {who})"
 
@@ -191,4 +200,10 @@ def _to_telethon_proxy(proxy: str | None) -> Any:
     if not hostport:
         return None
     host, _, port = hostport.rpartition(":")
+    # ⭐ اعتبارسنجی: رشتهٔ بدون پورت (مثل socks5://host) یا پورت غیرعددی قبلاً
+    # ValueError می‌داد و کل startup را با traceback مبهم سقوط می‌داد. اکنون None
+    # برمی‌گرداند و هشدار لاگ می‌شود تا startup ادامه یابد.
+    if not host or not port.isdigit():
+        logger.warning("proxy نامعتبر نادیده گرفته شد: %r", proxy)
+        return None
     return (scheme, host, int(port))

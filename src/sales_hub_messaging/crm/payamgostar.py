@@ -313,8 +313,16 @@ class PayamgostarCrmGateway(CrmGateway):
                     raise ValueError("نشانی SOAP (wsdl_url/base_url) موجود نیست")
                 session = requests.Session()
                 session.verify = self._settings.verify_ssl
+                # ⭐ operation_timeout برای فراخوانی‌های post (SaveBusinessNote و …)
+                # در zeep 4.x تنظیم نشود و فقط timeout (WSDL-load) بسته شود،
+                # postها بی‌نهایت معلق می‌مانند و thread-pool از thread پر می‌شود.
                 client = Client(
-                    wsdl, transport=Transport(timeout=self._settings.timeout_s, session=session)
+                    wsdl,
+                    transport=Transport(
+                        timeout=self._settings.timeout_s,
+                        operation_timeout=self._settings.timeout_s,
+                        session=session,
+                    ),
                 )
                 try:
                     operations = set(client.service._operations)
@@ -393,9 +401,22 @@ def _to_crm_error(exc: Exception) -> CrmError:
     if "Fault" in name:
         # خطای منطقی SOAP (اعتبارسنجی/مجوز) → تکرار بی‌فایده
         return CrmError(f"soap_fault:{name}", message, transient=False)
-    if "Timeout" in name or "Transport" in name or "Connection" in name:
+    if "Timeout" in name or "Connection" in name:
         # خطای شبکه/timeout → تکرار در صف CRM منطقی است
         return CrmError(f"soap_transport:{name}", message, transient=True)
+    if "Transport" in name:
+        # zeep TransportError: فقط 5xx/timeout موقت است؛ 4xx (مثل 404 endpoint)
+        # قطعی و تکرار بی‌فایده است. بدون این شاخه، 4xx تا max_attempts تکرار
+        # می‌شد و فراخوانی CRM را هدر می‌داد.
+        status = getattr(exc, "status_code", None)
+        if isinstance(status, int) and 400 <= status < 500:
+            return CrmError(f"soap_transport_{status}:{name}", message, transient=False)
+        return CrmError(f"soap_transport:{name}", message, transient=True)
+    # خطای ساختار/schema/XML پاسخ قطعی است (سرور XML بد برگردانده)؛ تکرار تغییری
+    # نمی‌کند — نسخهٔ قبلی همهٔ این‌ها را transient می‌کرد و تا max_attempts
+    # فراخوانی هدر می‌داد.
+    if any(tag in name for tag in ("Parse", "XML", "Schema", "Syntax")):
+        return CrmError(f"soap_parse:{name}", message, transient=False)
     return CrmError(f"soap_error:{name}", message, transient=True)
 
 

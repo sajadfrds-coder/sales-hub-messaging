@@ -200,6 +200,14 @@ class ApiSettings(BaseModel):
     # /api/v1/webhooks/{platform}/{webhook_secret} — در حالت چندمستأجری راز
     # هر اتصال در DB ساخته می‌شود و این مقدار فقط برای مستأجر system است.
     webhook_secret: str = ""
+    # ⭐ توکن امضای وب‌هوک (اختیاری ولی توصیه‌شده): اگر تنظیم شود، هر Update باید
+    # هدر ``X-Telegram-Bot-Api-Secret-Token`` (Telegram) / معادل بله را با همین
+    # مقدار بیاورد (مقایسهٔ constant-time). راز مسیر به‌تنهایی کافی نیست چون در
+    # لاگ‌های پروک/referrer نشت می‌کند. خالی = فقط راز مسیر (legacy).
+    webhook_secret_token: str = ""
+    # حداکثر حجم بدنهٔ وب‌هوک (KB) — Updateهای بله/تلگرام کوچک‌اند؛ رد زودهنگام
+    # برای جلوگیری از DoS حافظه با بدنهٔ چند-گیگابایتی.
+    webhook_max_body_kb: int = 64
 
 
 class Settings(BaseSettings):

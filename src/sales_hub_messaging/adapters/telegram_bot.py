@@ -18,6 +18,7 @@ from pathlib import Path
 from sales_hub_messaging.adapters.http_base import (
     BaseHttpAdapter,
     _HttpError,
+    stat_document,
     upload_timeout_s,
 )
 from sales_hub_messaging.config import TelegramBotSettings
@@ -58,15 +59,17 @@ class TelegramBotAdapter(MessagingAdapter, BaseHttpAdapter):
         self, to: str, file_path: Path, caption: str = "", *,
         idempotency_key: str | None = None,
     ) -> AdapterResult:
-        stat = file_path.stat()
-        self.capabilities.check_document_size(stat.st_size)
+        # ⭐ stat_document: FileNotFoundError → PermanentSendError("storage_file_missing")
+        # (نه کرش خام → UnknownSendError که reconcile را آلوده می‌کند).
+        size_bytes = stat_document(file_path)
+        self.capabilities.check_document_size(size_bytes)
         with file_path.open("rb") as fh:
             try:
                 body = await self._post(
                     "sendDocument",
                     data={"chat_id": to, "caption": caption},
                     files={"document": (file_path.name, fh, "application/pdf")},
-                    timeout_s=upload_timeout_s(stat.st_size),
+                    timeout_s=upload_timeout_s(size_bytes),
                 )
             except _HttpError as exc:
                 raise _to_tg_error(exc) from exc
@@ -101,7 +104,9 @@ class TelegramBotAdapter(MessagingAdapter, BaseHttpAdapter):
             body = await self._post("getMe")
         except Exception as exc:  # noqa: BLE001
             return False, f"getMe ناموفق: {exc}"
-        result = body.get("result") or {}
+        raw_result = body.get("result")
+        # ⭐ گارد غیر-dict: پاسخ ممال ممکن است result را به‌صورت غیر-dict برگرداند.
+        result = raw_result if isinstance(raw_result, dict) else {}
         username = result.get("username") or "?"
         return True, f"توکن بات تلگرام معتبر است (@{username})"
 
@@ -109,7 +114,8 @@ class TelegramBotAdapter(MessagingAdapter, BaseHttpAdapter):
     def _result(body: dict) -> AdapterResult:
         if not body.get("ok"):
             raise _body_error(body)
-        result = body.get("result") or {}
+        raw_result = body.get("result")
+        result = raw_result if isinstance(raw_result, dict) else {}
         message_id = result.get("message_id")
         return AdapterResult(
             external_message_id=str(message_id) if message_id else None,

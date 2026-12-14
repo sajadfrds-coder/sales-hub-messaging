@@ -22,9 +22,11 @@ ref_code دارد یا تطبیق دستی) انجام می‌شود.
 from __future__ import annotations
 
 import logging
+import secrets
 from typing import Any
 
 from fastapi import APIRouter, Request
+from fastapi.responses import JSONResponse
 
 from sales_hub_messaging.config import Settings
 from sales_hub_messaging.domain.enums import Channel, ConsentEventType
@@ -36,6 +38,9 @@ logger = logging.getLogger(__name__)
 
 #: کانال‌هایی که Update «تلگرام‌مانند» می‌فرستند و وب‌هوک دارند.
 WEBHOOK_PLATFORMS = (Channel.BALE, Channel.TELEGRAM_BOT)
+
+#: نام هدر امضای تلگرام/بله (Bot API secret token) — در setWebhook تنظیم می‌شود.
+WEBHOOK_TOKEN_HEADER = "X-Telegram-Bot-Api-Secret-Token"
 
 WELCOME_BOUND = (
     "سلام!\n"
@@ -55,7 +60,31 @@ def build_webhook_router(pool: Any, settings: Settings) -> APIRouter:
 
     @router.post("/{platform}/{secret}", summary="دریافت Update پیام‌رسان (بله/تلگرام)")
     async def receive(platform: str, secret: str, request: Request) -> dict[str, Any]:
-        update = await _parse_update(request)
+        # ⭐ گارد حجم بدنه (DoS): قبل از خواندن بدنه، Content-Length را بررسی کن.
+        max_bytes = settings.api.webhook_max_body_kb * 1024
+        cl = request.headers.get("content-length")
+        if cl is not None:
+            try:
+                if int(cl) > max_bytes:
+                    return JSONResponse(
+                        status_code=413,
+                        content={"ok": False, "error": "payload_too_large"},
+                    )
+            except ValueError:
+                return JSONResponse(
+                    status_code=400, content={"ok": False, "error": "bad_content_length"}
+                )
+        # ⭐ امضای وب‌هوک: اگر توکن سراسری تنظیم شده، هدر X-Telegram-Bot-Api-Secret-Token
+        # باید constant-time تطبیق کند. راز مسیر به‌تنهایی کافی نیست (نشت در لاگ/referrer).
+        token = settings.api.webhook_secret_token
+        if token:
+            header_val = request.headers.get(WEBHOOK_TOKEN_HEADER) or ""
+            if not secrets.compare_digest(header_val, token):
+                logger.warning("webhook: هدر امضا نامعتبر或缺 (%s)", platform)
+                return JSONResponse(
+                    status_code=401, content={"ok": False, "error": "bad_signature"}
+                )
+        update = await _parse_update(request, max_bytes)
         try:
             channel = Channel(platform)
         except ValueError:
@@ -104,7 +133,7 @@ async def _resolve_tenant(
 ) -> str | None:
     """شناسایی مستأجر: راز ایستا (system) یا راز اتصال در DB (چندمستأجری)."""
     static_secret = (settings.api.webhook_secret or "").strip()
-    if static_secret and secret == static_secret:
+    if static_secret and secrets.compare_digest(secret, static_secret):
         return SYSTEM_TENANT_ID
     found = await store.find_connection_by_webhook_secret(pool, secret)
     if found is None:
@@ -115,9 +144,17 @@ async def _resolve_tenant(
     return tenant_id
 
 
-async def _parse_update(request: Request) -> dict[str, Any]:
+async def _parse_update(request: Request, max_bytes: int) -> dict[str, Any]:
     try:
-        data = await request.json()
+        # محدودیت حجم هنگام خواندن بدنه — سرورهای غیرشفاف ممکن است Content-Length
+        # را نزنند؛ این شرط اضافی اطمینان می‌دهد بدنهٔ غول‌پیکر خوانده نشود.
+        body = await request.body()
+        if len(body) > max_bytes:
+            logger.warning("webhook: بدنهٔ بزرگ رد شد (%s bytes)", len(body))
+            return {}
+        import json
+
+        data = json.loads(body) if body else {}
     except Exception:  # noqa: BLE001 — بدنهٔ خراب فقط نادیده گرفته می‌شود
         return {}
     return data if isinstance(data, dict) else {}

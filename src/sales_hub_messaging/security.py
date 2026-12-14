@@ -19,6 +19,7 @@ logger = logging.getLogger(__name__)
 
 _fernet: Fernet | None = None
 _key_provided = False
+_plaintext_warned = False
 
 
 def init(master_key: str) -> None:
@@ -27,6 +28,14 @@ def init(master_key: str) -> None:
         _fernet = Fernet(master_key.encode())
         _key_provided = True
     else:
+        # ⭐ هشدار صریح: در production این یعنی همهٔ توکن‌ها/handle‌ها plaintext
+        # ذخیره می‌شوند. برای سخت‌گیری بیشتر، ``SHM_REQUIRE_ENCRYPTION=1`` را
+        # تنظیم کنید تا startup (نه این ماژول) با خطا متوقف شود.
+        logger.error(
+            "SHM_SECURITY__MASTER_KEY تنظیم نشده — مقادیر حساس بدون رمزنگاری "
+            "ذخیره می‌شوند. این حالت فقط برای محیط توسعه است؛ در production "
+            "حتماً MASTER_KEY را از Secret Manager تنظیم کنید."
+        )
         warnings.warn(
             "SHM_SECURITY__MASTER_KEY تنظیم نشده است؛ مقادیر بدون رمزنگاری ذخیره "
             "می‌شوند. این حالت فقط برای محیط توسعه است.",
@@ -35,7 +44,15 @@ def init(master_key: str) -> None:
 
 
 def encrypt(value: str) -> str:
+    global _plaintext_warned
     if _fernet is None:
+        # ⭐ در هر فراخوانی واقعی encrypt بدون کلید، یک‌بار ERROR لاگ می‌شود تا
+        # در لاگ‌های production بی‌صدا نماند (هشدار init ممکن است جا بیفتد).
+        if not _plaintext_warned:
+            _plaintext_warned = True
+            logger.error(
+                "encrypt() بدون MASTER_KEY فراخوانی شد — مقدار plaintext ذخیره شد."
+            )
         return value
     return _fernet.encrypt(value.encode()).decode()
 

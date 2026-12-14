@@ -21,6 +21,7 @@ from typing import Any
 from sales_hub_messaging.adapters.http_base import (
     BaseHttpAdapter,
     _HttpError,
+    stat_document,
     upload_timeout_s,
 )
 from sales_hub_messaging.config import EitaaSettings
@@ -58,8 +59,9 @@ class EitaaAdapter(MessagingAdapter, BaseHttpAdapter):
         self, to: str, file_path: Path, caption: str = "", *,
         idempotency_key: str | None = None,
     ) -> AdapterResult:
-        stat = file_path.stat()
-        self.capabilities.check_document_size(stat.st_size)
+        # ⭐ stat_document: FileNotFoundError → PermanentSendError("storage_file_missing")
+        size_bytes = stat_document(file_path)
+        self.capabilities.check_document_size(size_bytes)
         with file_path.open("rb") as fh:
             try:
                 body = await self._post(
@@ -67,7 +69,7 @@ class EitaaAdapter(MessagingAdapter, BaseHttpAdapter):
                     "sendFile",
                     data={"chat_id": to, "caption": caption},
                     files={"file": (file_path.name, fh, "application/pdf")},
-                    timeout_s=upload_timeout_s(stat.st_size),
+                    timeout_s=upload_timeout_s(size_bytes),
                 )
             except _HttpError as exc:
                 raise _to_eitaa_error(exc) from exc
@@ -94,7 +96,9 @@ class EitaaAdapter(MessagingAdapter, BaseHttpAdapter):
 
     @staticmethod
     def _result(body: dict) -> AdapterResult:
-        if body.get("ok") is not True:
+        # ⭐ truthy به‌جای identity-check: سازگار با پاسخ‌هایی که ok را به‌صورت
+        # 1/"true" برمی‌گردانند (مطابق بقیهٔ آداپتورهای تلگرام‌مانند).
+        if not body.get("ok"):
             raise _body_error(body)
         return AdapterResult(
             external_message_id=None,  # ایتا شناسهٔ پیام باز نمی‌گرداند

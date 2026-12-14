@@ -361,6 +361,7 @@ async def claim_due_items(
                           sti.kind, sti.caption, sti.file_name, sti.storage_key,
                           sti.size_bytes, sti.ref_code, sti.attempt_count,
                           sti.tenant_id, c.handle_encrypted,
+                          c.id AS contact_id,
                           c.started_at AS contact_started_at,
                           NOT EXISTS (
                               SELECT 1 FROM send_target_items x
@@ -372,6 +373,25 @@ async def claim_due_items(
                 limit,
             )
         )
+
+
+async def consent_active(pool: asyncpg.Pool, contact_id: str) -> bool:
+    """بررسی زندهٔ رضایت در لحظهٔ ارسال.
+
+    claim_due_items رضایت را در زمان برداشت چک می‌کند، ولی بین claim و فراخوانی
+    واقعی API فاصله می‌افتد (pacing/قفل کانال). اگر مشتری در این پنجره رضایت خود
+    را لغو کرده باشد، worker نباید پیام بفرستد (compliance/opt-out). این یک
+    پرس‌وجوی سبک است که worker پیش از فراخوانی آداپتور انجام می‌دهد.
+    """
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT status, consent_status FROM customer_messenger_contacts "
+            "WHERE id=$1",
+            contact_id,
+        )
+    if row is None:
+        return False
+    return row["status"] == "VERIFIED" and row["consent_status"] == "GRANTED"
 
 
 # ------------------------------------------------------------------------ transitions
@@ -451,6 +471,16 @@ async def finalize_item(
     پیام‌گستر)، وضعیت مقصد/درخواست همچنان به‌روز می‌شود ولی ردیفی در
     ``crm_activity_sync`` درج نمی‌شود — یعنی هیچ یادداشتی در پیام‌گستر ثبت
     نمی‌شود. صف CRM خالی می‌ماند و CrmSyncWorker در حالت no-op می‌نشیند.
+
+    ⭐ مالکیت و سلسله‌مراتب تصمیم: به‌روزرسانی فقط وقتی ردیف هنوز ``SENDING``
+    باشد یا reaper آن را به ``UNKNOWN`` (worker_lost) برده باشد اعمال می‌شود.
+    بدین‌ترتیب:
+      * worker کند ولی موفق → ``UNKNOWN→ACCEPTED`` بازنویسی می‌شود (حقیقت worker
+        برنده است) و ردیف CRM sync با نتیجهٔ صحیح ساخته/به‌روز می‌شود؛
+      * ``CANCELLED`` (لغو رضایت) هرگز بازنویسی نمی‌شود (تطابق compliance)؛
+      * تصمیم قطعی قبلی (``ACCEPTED``/``FAILED``) هم بازنویسی نمی‌شود.
+    اگر ردیف در وضعیت غیرقابل‌بازنویسی باشد، ``target_id`` برابر None می‌شود و
+    ساخت ردیف CRM sync رد می‌گردد.
     """
     async with pool.acquire() as conn, conn.transaction():
         # RETURNING target_id ذخیره می‌کند یک SELECT جداگانه (M7).
@@ -465,7 +495,7 @@ async def finalize_item(
                 last_error_class = $4,
                 last_error_code = $5,
                 updated_at = now()
-            WHERE id = $1
+            WHERE id = $1 AND status IN ('SENDING', 'UNKNOWN')
             RETURNING target_id
             """,
             sti_id,
@@ -481,7 +511,11 @@ async def finalize_item(
 
 
 async def _maybe_create_crm_sync(
-    conn: asyncpg.Connection, target_id: str, *, write_back_enabled: bool = True
+    conn: asyncpg.Connection,
+    target_id: str,
+    *,
+    write_back_enabled: bool = True,
+    terminal: bool = True,
 ) -> None:
     """اگر همهٔ فایل‌های مقصد به وضعیت پایانی رسیده باشند، صف CRM ساخته می‌شود.
 
@@ -491,6 +525,18 @@ async def _maybe_create_crm_sync(
     ⭐ READ-ONLY: وقتی ``write_back_enabled=False`` است، بخش «درج در
     crm_activity_sync» کاملاً حذف می‌شود (ولی به‌روزرسانی وضعیت مقصد/درخواست
     همچنان انجام می‌شود تا درخواست به وضعیت پایانی COMPLETED/FAILED برسد).
+
+    ⭐ ``terminal``: نتیجهٔ قطعی worker (ACCEPTED/FAILED/UNKNOWN از سمت API)
+    qualifies برای ثبت سابقه در CRM است؛ ولی UNKNOWN ناشی از «worker_lost»
+    (reaper) qualified نیست چون معنایش «نمی‌دانیم worker اصلاً تلاش کرد یا نه»
+    است و نوشتن آن در پیام‌گستر گمراه‌کننده است. در آن حالت فقط وضعیت
+    target/request به‌روز می‌شود و صف CRM ساخته نمی‌شود تا worker کند در نهایت
+    با نتیجهٔ واقعی (via finalize) ردیف را بسازد.
+
+    ⭐ ON CONFLICT DO UPDATE: اگر ردیفی از قبل موجود باشد (مثلاً reaper قدیمی
+    ساخته یا finalize دوبار شده)، payload/identity به‌روز می‌شود و status به
+    ``PENDING`` بازمی‌گردد تا CrmSyncWorker با جدیدترین نتیجه sync کند — رفع
+    باگ stale UNKNOWN که با ``DO NOTHING`` برای همیشه می‌ماند.
     """
     # EXISTS به‌جای count(*) — در اولین تطابق short-circuit می‌کند (M8).
     has_open = await conn.fetchval(
@@ -584,12 +630,15 @@ async def _maybe_create_crm_sync(
     # ⚠️ target_id از fetchval به‌صورت uuid.UUID می‌آید (asyncpg)؛ str() لازم است
     # — باگ تاریخی: اسلایس مستقیم UUID با TypeError کل تراکنش finalize را
     # برمی‌گرداند و آیتم در SENDING می‌ماند (reaper آن را UNKNOWN می‌کند).
-    if not write_back_enabled:
-        # ⭐ READ-ONLY: هیچ یادداشتی در پیام‌گستر ثبت نمی‌شود؛ صف CRM خالی
-        # می‌ماند. وضعیت مقصد/درخواست بالا به‌روز شده و کافی است.
+    if not write_back_enabled or not terminal:
+        # ⭐ READ-ONLY (write_back_enabled=False) یا نتیجهٔ غیرقطعی (terminal=False،
+        # یعنی UNKNOWN ناشی از worker_lost): هیچ یادداشتی در پیام‌گستر ثبت
+        # نمی‌شود؛ صف CRM خالی می‌ماند. وضعیت مقصد/درخواست بالا به‌روز شده و کافی
+        # است. در حالت worker_lost، worker کند در نهایت با finalize واقعی ردیف
+        # CRM sync را می‌سازد.
         logger.info(
-            "crm write-back disabled — skip crm_activity_sync insert target=%s",
-            target_id,
+            "crm sync row skipped — write_back=%s terminal=%s target=%s",
+            write_back_enabled, terminal, target_id,
         )
         return
     marker = f"SH:{str(target_id)[:8]}"
@@ -598,7 +647,12 @@ async def _maybe_create_crm_sync(
         INSERT INTO crm_activity_sync
             (target_id, idempotency_key, crm_identity_id, payload, tenant_id)
         VALUES ($1, $2, $3, $4::jsonb, $5)
-        ON CONFLICT (target_id) DO NOTHING
+        ON CONFLICT (target_id) DO UPDATE SET
+            idempotency_key = EXCLUDED.idempotency_key,
+            crm_identity_id = EXCLUDED.crm_identity_id,
+            payload = EXCLUDED.payload,
+            status = 'PENDING',
+            updated_at = now()
         """,
         target_id,
         f"target:{target_id}",
@@ -618,6 +672,12 @@ async def requeue_stuck_items(
 
     چون نمی‌دانیم درخواست به API رسیده یا نه، محافظه‌کارانه UNKNOWN
     ثبت می‌شود (نه PENDING) تا ارسال مجدد خودکار رخ ندهد (FR-032).
+
+    ⭐ ردیف CRM sync برای UNKNOWN ساخته نمی‌شود (``terminal=False``): نتیجهٔ
+    «worker_lost» قطعی نیست و نوشتن آن در پیام‌گستر گمراه‌کننده است. اگر worker
+    کند در نهایت نتیجهٔ واقعی را گزارش دهد، finalize ردیف UNKNOWN را به
+    نتیجهٔ قطعی بازنویسی و سپس ردیف CRM sync را (با payload صحیح) می‌سازد.
+    وضعیت target/request همچنان به‌روز می‌شود تا UI وضعیت UNKNOWN را نشان دهد.
     """
     async with pool.acquire() as conn, conn.transaction():
         stuck = await conn.fetch(
@@ -633,7 +693,9 @@ async def requeue_stuck_items(
         )
         for row in stuck:
             await _maybe_create_crm_sync(
-                conn, row["target_id"], write_back_enabled=write_back_enabled
+                conn, row["target_id"],
+                write_back_enabled=write_back_enabled,
+                terminal=False,
             )
         return len(stuck)
 
@@ -675,10 +737,24 @@ async def cancel_items_for_revoked_contacts(
 # ------------------------------------------------------------------------------ reads
 
 
-async def get_request_view(pool: asyncpg.Pool, request_id: str) -> dict[str, Any] | None:
-    """نمای تجمعی برای API (نمونهٔ ۱۱.۲ سند)."""
+async def get_request_view(
+    pool: asyncpg.Pool, request_id: str, *, tenant_id: str | None = None
+) -> dict[str, Any] | None:
+    """نمای تجمعی برای API (نمونهٔ ۱۱.۲ سند).
+
+    ⭐ ``tenant_id`` (اختیاری ولی توصیه‌شده): فیلتر دفاع‌در-عمق — حتی اگر caller
+    فقط شناسهٔ خودش را پاس دهد، یک caller آینده با شناسهٔ نامطمئن نمی‌تواند
+    وضعیت درخواست مستأجر دیگر را بخواند.
+    """
     async with pool.acquire() as conn:
-        request = await conn.fetchrow("SELECT * FROM send_requests WHERE id=$1", request_id)
+        if tenant_id is not None:
+            request = await conn.fetchrow(
+                "SELECT * FROM send_requests WHERE id=$1 AND tenant_id=$2",
+                request_id,
+                tenant_id,
+            )
+        else:
+            request = await conn.fetchrow("SELECT * FROM send_requests WHERE id=$1", request_id)
         if request is None:
             return None
         targets = await conn.fetch(

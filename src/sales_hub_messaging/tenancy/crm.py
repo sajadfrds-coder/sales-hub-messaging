@@ -50,9 +50,11 @@ class TenantCrmResolver:
                     CrmSettings(
                         base_url=config.get("base_url", ""),
                         wsdl_url=config.get("wsdl_url", ""),
-                        username=config["username"],
-                        password=config["password"],
-                        crm_object_type_code=config["crm_object_type_code"],
+                        # ⭐ همهٔ فیلدها با .get خوانده شوند تا یک ردیف ناقص/در حال
+                        # drift کل resolver را برای آن مستأجر کرش نکند.
+                        username=config.get("username", ""),
+                        password=config.get("password", ""),
+                        crm_object_type_code=config.get("crm_object_type_code", ""),
                         api_mode=config.get("api_mode", "auto"),
                         verify_ssl=config.get("verify_ssl", True),
                         note_endpoint=config.get("note_endpoint", ""),

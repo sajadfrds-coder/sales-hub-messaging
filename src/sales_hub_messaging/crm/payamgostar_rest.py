@@ -146,7 +146,15 @@ class PayamgostarRestClient:
                     headers={"Content-Type": "application/x-www-form-urlencoded"},
                 )
             except httpx.HTTPError as exc:
-                last_error = exc
+                # ⭐ wrap در CrmError تا ``raise last_error`` در انتهای تابع یک
+                # خطای ساختاریافته با کد crm_auth_unreachable باشد (نه httpx
+                # خام که از ``except CrmError`` عبور می‌کرد و به crm_unexpected
+                # می‌رسید).
+                last_error = CrmError(
+                    "crm_auth_unreachable",
+                    f"خطای شبکه روی {path}: {exc} — نشانی سرور و دسترسی شبکه را بررسی کنید.",
+                    transient=True,
+                )
                 logger.debug("auth %s خطای شبکه: %s", path, exc)
                 continue
             if response.status_code in (401, 403):
@@ -219,6 +227,14 @@ class PayamgostarRestClient:
         }
         response = await self._request("POST", _PERSON_FIND_PATH, json_body=body)
         payload = _json(response)
+        # ⭐ گارد غیر-dict: اگر سرور آرایه/اسکالر برگرداند، ``.get`` کرش می‌کرد و
+        # کل بچ سینک را قطع می‌کرد (get_person همین گارد را دارد).
+        if not isinstance(payload, dict):
+            raise CrmError(
+                "crm_person_bad_payload",
+                "پاسخ person/find ساختار dict ندارد.",
+                transient=False,
+            )
         data = payload.get("data")
         if data is None:
             data = payload.get("Data")  # برخی نسخه‌ها PascalCase برمی‌گردانند
@@ -294,6 +310,11 @@ class PayamgostarRestClient:
                     )
                     continue
                 payload = _json(response, default={})
+                # ⭐ گارد غیر-dict: برخی endpointها یادداشت را به‌صورت آرایهٔ شناسه
+                # برمی‌گردانند؛ ``.get`` روی list کرش می‌کرد و به‌جای خطای
+                # ساختاریافته به ``crm_unexpected`` می‌رسید.
+                if not isinstance(payload, dict):
+                    payload = {}
                 crm_id = (
                     payload.get("CrmId")
                     or payload.get("crmId")
@@ -424,6 +445,10 @@ def _parse_token(response: httpx.Response, auth_path: str) -> _Token | None:
     try:
         payload = response.json()
     except ValueError:
+        return None
+    # ⭐ برخی استقرارهای legacy توکن را به‌صورت رشتهٔ خالی/اسکالر برمی‌گردانند؛
+    # ``.get`` روی غیر-dict کرش می‌کرد و auth با AttributeError سقوط می‌کرد.
+    if not isinstance(payload, dict):
         return None
     access = (
         payload.get("access_token")

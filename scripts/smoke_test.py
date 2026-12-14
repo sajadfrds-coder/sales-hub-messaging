@@ -279,6 +279,202 @@ def test_soap_crm_id_parsing() -> None:
     assert final3 == "guid-456", f"primitive string must be preserved, got {final3!r}"
 
 
+def test_ssrf_guard() -> None:
+    """⭐ SSRF guard: reject private/loopback/link-local hosts; allow public."""
+    from sales_hub_messaging.net_guard import UrlValidationError, validate_outbound_url
+
+    # dev mode off → private hosts rejected
+    os.environ.pop("SHM_ALLOW_PRIVATE_NET", None)
+    for bad in ("http://127.0.0.1", "http://localhost", "http://169.254.169.254/",
+                "http://10.0.0.1", "http://192.168.1.1"):
+        try:
+            validate_outbound_url(bad, field="base_url")
+            raise AssertionError(f"should reject {bad}")
+        except UrlValidationError:
+            pass
+    # bad scheme rejected
+    for bad in ("ftp://example.com", "file:///etc/passwd", "javascript:alert(1)"):
+        try:
+            validate_outbound_url(bad, field="base_url")
+            raise AssertionError(f"should reject scheme {bad}")
+        except UrlValidationError:
+            pass
+    # dev mode on → localhost allowed
+    os.environ["SHM_ALLOW_PRIVATE_NET"] = "1"
+    try:
+        assert validate_outbound_url("http://localhost:8080", field="base_url")
+    finally:
+        os.environ.pop("SHM_ALLOW_PRIVATE_NET", None)
+
+
+def test_storage_path_traversal() -> None:
+    """⭐ Path traversal: storage_key that escapes root → PermanentSendError."""
+    from sales_hub_messaging.domain.ports import PermanentSendError
+    from sales_hub_messaging.sending.worker import _resolve_storage_path
+
+    # absolute path → rejected (Path(root) / "/etc/passwd" == /etc/passwd without guard)
+    try:
+        _resolve_storage_path("/srv/storage", "/etc/passwd")
+        raise AssertionError("absolute storage_key must be rejected")
+    except PermanentSendError as exc:
+        assert "invalid_storage_key" in exc.code
+    # parent traversal → rejected
+    try:
+        _resolve_storage_path("/srv/storage", "../../etc/passwd")
+        raise AssertionError("traversal storage_key must be rejected")
+    except PermanentSendError as exc:
+        assert "invalid_storage_key" in exc.code
+    # valid relative path → resolved under root
+    p = _resolve_storage_path("/srv/storage", "tenantA/doc.pdf")
+    assert str(p).startswith("/srv/storage"), f"valid path must stay under root: {p}"
+
+
+def test_safir_normalize_phone_98_guard() -> None:
+    """⭐ رفع باگ: شمارهٔ ۱۰‌رقمی شروع‌شده با «98» نباید به‌عنوان ۹... پذیرفته شود."""
+    from sales_hub_messaging.adapters.bale_safir import normalize_phone
+
+    # 10-digit starting with 98 → must be rejected (would produce 989891212345)
+    try:
+        normalize_phone("9891212345")
+        raise AssertionError("98-prefixed 10-digit must be rejected")
+    except Exception as e:
+        assert "safir_invalid_phone" in str(e) or "PermanentSendError" in type(e).__name__
+    # legitimate 10-digit starting with 9 still works
+    assert normalize_phone("9121234567") == "989121234567"
+
+
+def test_safir_looks_like_html_fixed() -> None:
+    """⭐ رفع باگ: substring ساده false positive می‌داد؛ نسخهٔ جدید تگ‌های جفت می‌خواهد."""
+    from sales_hub_messaging.adapters.bale_safir import _looks_like_html
+
+    assert _looks_like_html("hello <b>world</b>") is True
+    assert _looks_like_html('click <a href="https://ble.ir">here</a>') is True
+    # false positive های قدیمی نباید دیگر HTML تشخیص داده شوند
+    assert _looks_like_html("The <b> tag is for bold") is False, "unpaired <b> must not be HTML"
+    assert _looks_like_html("compare <a and b") is False, "bare <a must not be HTML"
+    assert _looks_like_html("plain text") is False
+
+
+def test_bale_result_non_dict_guard() -> None:
+    """⭐ رفع باگ: result غیر-dict (list/str) نباید کرش کند."""
+    from sales_hub_messaging.adapters.bale import BaleAdapter
+    from sales_hub_messaging.domain.ports import UnknownSendError
+
+    # result as list → ok:true but no message_id → UnknownSendError (not AttributeError)
+    try:
+        BaleAdapter._result({"ok": True, "result": [1, 2, 3]})
+    except UnknownSendError as exc:
+        assert "bale_no_message_id" in exc.code
+    except AttributeError:
+        raise AssertionError("list result must not crash with AttributeError")
+    # result as string
+    try:
+        BaleAdapter._result({"ok": True, "result": "weird"})
+    except UnknownSendError:
+        pass
+    except AttributeError:
+        raise AssertionError("string result must not crash")
+
+
+def test_telegram_bot_result_non_dict_guard() -> None:
+    """⭐ رفع باگ: result غیر-dict در تلگرام-بات نباید کرش کند."""
+    from sales_hub_messaging.adapters.telegram_bot import TelegramBotAdapter
+
+    # result as list → no crash, message_id None
+    res = TelegramBotAdapter._result({"ok": True, "result": [1, 2]})
+    assert res.external_message_id is None
+    # result as string → no crash
+    res = TelegramBotAdapter._result({"ok": True, "result": "weird"})
+    assert res.external_message_id is None
+
+
+def test_soap_error_classify() -> None:
+    """⭐ رفع باگ: XML/Parse errors و TransportError 4xx باید permanent باشند."""
+    from sales_hub_messaging.crm.payamgostar import _to_crm_error
+    from sales_hub_messaging.domain.ports import CrmError
+
+    # XMLSyntaxError → permanent (was transient → wasted max_attempts retries)
+    class _XMLSyntaxError(Exception):
+        pass
+
+    err = _to_crm_error(_XMLSyntaxError("malformed xml"))
+    assert err.transient is False, f"XML parse error must be permanent, got {err.transient}"
+
+    # zeep TransportError with 404 status → permanent
+    class _TransportError(Exception):
+        status_code = 404
+
+    err = _to_crm_error(_TransportError("not found"))
+    assert err.transient is False, "TransportError 404 must be permanent"
+
+    # zeep TransportError with 503 status → transient
+    class _TransportError503(Exception):
+        status_code = 503
+
+    err = _to_crm_error(_TransportError503("server down"))
+    assert err.transient is True, "TransportError 5xx must be transient"
+
+    # zeep TimeoutError → transient
+    class _Timeout(Exception):
+        pass
+
+    err = _to_crm_error(_Timeout("timed out"))
+    assert err.transient is True, "timeout must be transient"
+
+
+def test_eitaa_truthy_ok() -> None:
+    """⭐ رفع باگ: ``ok is not True`` بیش‌ازحد سخت‌گیر بود؛ حالا truthy."""
+    from sales_hub_messaging.adapters.eitaa import EitaaAdapter
+
+    # ok=True
+    res = EitaaAdapter._result({"ok": True})
+    assert res.external_message_id is None
+    # ok missing → PermanentSendError
+    from sales_hub_messaging.domain.ports import PermanentSendError
+
+    try:
+        EitaaAdapter._result({"ok": False})
+        raise AssertionError("ok=False must raise")
+    except PermanentSendError:
+        pass
+
+
+def test_tg_user_proxy_validation() -> None:
+    """⭐ رفع باگ: proxy بدون پورت نباید startup را با ValueError سقوط دهد."""
+    from sales_hub_messaging.adapters.telegram_user import _to_telethon_proxy
+
+    assert _to_telethon_proxy(None) is None
+    assert _to_telethon_proxy("") is None
+    # بدون پورت → None (نه ValueError)
+    assert _to_telethon_proxy("socks5://host") is None, "no-port proxy must return None"
+    # پورت غیرعددی → None
+    assert _to_telethon_proxy("socks5://host:abc") is None
+    # معتبر
+    assert _to_telethon_proxy("socks5://127.0.0.1:1080") == ("socks5", "127.0.0.1", 1080)
+
+
+def test_rubika_non_dict_guard() -> None:
+    """⭐ رفع باگ: data غیر-dict در روبیکا نباید کرش کند."""
+    from pathlib import Path
+
+    from sales_hub_messaging.adapters.rubika import RubikaAdapter, _file_inline
+    from sales_hub_messaging.domain.ports import PermanentSendError
+
+    # _result with data as list → no AttributeError
+    res = RubikaAdapter._result({"status": "OK", "data": [1, 2, 3]})
+    assert res.external_message_id is None
+    # _result with data.message as list → no crash
+    res = RubikaAdapter._result({"status": "OK", "data": {"message": [1, 2]}})
+    assert res.external_message_id is None
+    # _file_inline with data as list → PermanentSendError (not AttributeError)
+    try:
+        _file_inline({"data": [1, 2]}, Path("x"))
+    except PermanentSendError:
+        pass
+    except AttributeError:
+        raise AssertionError("list data must not crash _file_inline")
+
+
 if __name__ == "__main__":
     print("=== Sales Hub Messaging — Smoke Test ===\n")
     test("normalize_phone (Persian/Arabic/landline)", test_normalize_phone)
@@ -295,4 +491,15 @@ if __name__ == "__main__":
     test("save_business_note no-op when read-only", test_save_business_note_readonly_noop)
     test("_soap_worth_trying (no fallback on transient)", test_soap_worth_trying)
     test("SOAP crm_id parsing (no zeep repr leak)", test_soap_crm_id_parsing)
+    # ---- new audit-pass tests ----
+    test("SSRF guard (reject private/loopback, allow dev)", test_ssrf_guard)
+    test("storage_key path traversal guard", test_storage_path_traversal)
+    test("safir normalize_phone 98-prefix guard", test_safir_normalize_phone_98_guard)
+    test("safir _looks_like_html fixed (no false positive)", test_safir_looks_like_html_fixed)
+    test("bale _result non-dict guard", test_bale_result_non_dict_guard)
+    test("telegram_bot _result non-dict guard", test_telegram_bot_result_non_dict_guard)
+    test("SOAP error classify (XML/4xx permanent)", test_soap_error_classify)
+    test("eitaa truthy ok check", test_eitaa_truthy_ok)
+    test("telegram_user proxy validation", test_tg_user_proxy_validation)
+    test("rubika non-dict guard", test_rubika_non_dict_guard)
     print("\n=== ALL TESTS PASSED ===")

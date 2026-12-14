@@ -337,9 +337,46 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
     _setup_logging(args.verbose)
     if asyncio.iscoroutinefunction(args.func):
-        asyncio.run(args.func(args))
+        _run_async_with_signals(args.func(args))
     else:
         args.func(args)
+
+
+def _run_async_with_signals(coro: Any) -> None:
+    """اجرای coroutine با هندل SIGTERM/SIGINT برای graceful shutdown.
+
+    ⭐ ``asyncio.run`` فقط SIGINT را به KeyboardInterrupt تبدیل می‌کند؛ SIGTERM
+    (سیگنالی که ``docker stop`` / k8s می‌فرستند) هندل نمی‌شود و پس از مهلت grace
+    به SIGKILL ختم می‌شود — pool بسته نمی‌شود و آیتم‌های SENDING/SYNCING برای
+    reaper به‌جا می‌مانند. اینجا هر دو سیگنال، task اصلی را cancel می‌کنند تا
+    حلقهٔ run_forever از ``_stopping`` مطلع شود و ``finally: await pool.close()``
+    اجرا شود.
+    """
+    import signal
+
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    task = loop.create_task(coro)
+
+    def _cancel(signum: int, _frame: Any) -> None:  # noqa: ARG001
+        logging.getLogger(__name__).info(
+            "سیگنال %s دریافت شد — در حال توقف graceful", signum
+        )
+        task.cancel()
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, _cancel, sig, None)
+        except NotImplementedError:
+            # ویندوز add_signal_handler را پیاده‌سازی نکرده؛ KeyboardInterrupt کفایت می‌کند.
+            pass
+
+    try:
+        loop.run_until_complete(task)
+    except asyncio.CancelledError:
+        logging.getLogger(__name__).info("shutdown کامل شد")
+    finally:
+        loop.close()
 
 
 if __name__ == "__main__":

@@ -126,8 +126,13 @@ class RubikaAdapter(MessagingAdapter, BaseHttpAdapter):
                 msg,
                 detail={"body": body},
             )
-        data = body.get("data") or {}
-        message_id = data.get("message_id") or (data.get("message") or {}).get("message_id")
+        raw_data = body.get("data")
+        # ⭐ گارد غیر-dict: روبیکا در POC ممکن است data را به‌صورت لیست/رشته برگرداند؛
+        # ``.get``/``.keys`` روی غیر-dict کرش می‌کرد.
+        data = raw_data if isinstance(raw_data, dict) else {}
+        raw_msg = data.get("message")
+        message = raw_msg if isinstance(raw_msg, dict) else {}
+        message_id = data.get("message_id") or message.get("message_id")
         return AdapterResult(
             external_message_id=str(message_id) if message_id else None,
             sent_at=datetime.now(UTC),
@@ -150,7 +155,10 @@ def _rnd(idempotency_key: str | None = None) -> int:
 
 
 def _file_inline(upload: dict[str, Any], file_path: Path) -> dict[str, Any]:
-    data = upload.get("data") or {}
+    raw_data = upload.get("data")
+    # ⭐ گارد غیر-dict: ``data.keys()`` روی لیست/رشته کرش می‌کرد قبل از رسیدن
+    # به بررسی missing (که دقیقاً برای شکست پاسخ طراحی شده بود).
+    data = raw_data if isinstance(raw_data, dict) else {}
     missing = {"dc_id", "file_id", "access_hash_rec"} - data.keys()
     if missing:
         # پاسخ upload با مستندات هم‌خوان نبود؛ کلیدها را در POC تطبیق دهید.

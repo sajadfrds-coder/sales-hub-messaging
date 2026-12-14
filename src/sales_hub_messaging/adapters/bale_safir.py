@@ -88,7 +88,7 @@ def normalize_phone(raw: str) -> str:
         pass
     elif digits.startswith("0") and len(digits) == 11:
         digits = "98" + digits[1:]
-    elif len(digits) == 10 and digits.startswith("9"):
+    elif len(digits) == 10 and digits.startswith("9") and not digits.startswith("98"):
         digits = "98" + digits
     if not _PHONE_RE.fullmatch(digits):
         raise PermanentSendError(
@@ -400,6 +400,20 @@ def _permanent_hint(code: int, description: str) -> str:
     return f"خطای قطعی سفیر ({code}): {description}"
 
 
+_ANCHOR_RE = re.compile(r"<a\s+[^>]*href\s*=", re.IGNORECASE)
+
+
 def _looks_like_html(text: str) -> bool:
-    """اگه متن شامل تگ‌های HTML معروف بله/سفیر است، parse_mode=HTML می‌فرستیم."""
-    return any(tag in text for tag in ("<b>", "<i>", "<a ", "<a>", "<code>", "<pre>"))
+    """اگه متن شامل تگ‌های HTML معروف بله/سفیر است، parse_mode=HTML می‌فرستیم.
+
+    رفع باگ: نسخهٔ قبلی از substring ساده استفاده می‌کرد و false positive می‌داد
+    (مثلاً متن «compare <a and b>» یا «The <b> tag …» → parse_mode=HTML → 400
+    «can't parse entities» → PermanentSendError). اکنون anchor با href و تگ‌های
+    باز/بسته هم‌نام چک می‌شوند (همان منطق bale.py).
+    """
+    if _ANCHOR_RE.search(text):
+        return True
+    for o, c in (("<b>", "</b>"), ("<i>", "</i>"), ("<code>", "</code>"), ("<pre>", "</pre>")):
+        if o in text and c in text:
+            return True
+    return False

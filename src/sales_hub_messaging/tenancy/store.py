@@ -335,24 +335,19 @@ async def set_webhook_secret(
 
     راز در URL وب‌هوک می‌نشیند (``/api/v1/webhooks/{platform}/{secret}``)؛
     اگر قبلاً ساخته شده باشد همان برگردانده می‌شود تا URL پایدار بماند.
+
+    ⭐ اتمیسم: یک UPDATE با COALESCE(NULLIF(webhook_secret,''), $3) هم «ساخت
+    اولیه» و هم «بازگرداندن مقدار موجود» را در یک گزاره انجام می‌دهد؛ رقابت
+    دو فراخوان هم‌زمان (TOCTOU) را حذف می‌کند که در غیر این صورت راز اول را
+    بی‌صدا بازنویسی می‌کرد و URL قبلی را می‌شکست.
     """
+    secret = "whk_" + secrets.token_urlsafe(24)
     async with pool.acquire() as conn:
-        existing = await conn.fetchval(
-            "SELECT webhook_secret FROM messenger_connections "
-            "WHERE tenant_id=$1 AND platform=$2 AND status <> 'DISABLED' "
-            "AND webhook_secret <> ''",
-            tenant_id,
-            platform.value,
-        )
-        if existing:
-            return str(existing), platform.value
-        secret = "whk_" + secrets.token_urlsafe(24)
-        # یکتایی راز تضمین‌شده است (ایندکس partial)؛ برخورد تقریباً ناممکن،
-        # ولی در صورت برخورد، یک بار تکرار می‌کنیم.
         row = await conn.fetchrow(
             """
             UPDATE messenger_connections
-            SET webhook_secret=$3, updated_at=now()
+            SET webhook_secret = COALESCE(NULLIF(webhook_secret, ''), $3),
+                updated_at = now()
             WHERE tenant_id=$1 AND platform=$2 AND status <> 'DISABLED'
             RETURNING webhook_secret
             """,
@@ -541,6 +536,11 @@ async def upsert_crm_contact(pool: asyncpg.Pool, tenant_id: str, contact: dict[s
     first_name, last_name, nick_name, mobile_phone, phones_json, email,
     customer_number, crm_modify_date.
     """
+    crm_person_id = (contact.get("crm_person_id") or "").strip()
+    if not crm_person_id:
+        # بدون شناسهٔ شخص، ردیف قابل upsert نیست (کلید conflict ناقص)؛ به‌جای
+        # کرش کردن کل بچ سینک، ردیف رد می‌شود.
+        return False
     async with pool.acquire() as conn:
         row = await conn.fetchrow(
             """
@@ -564,7 +564,7 @@ async def upsert_crm_contact(pool: asyncpg.Pool, tenant_id: str, contact: dict[s
             RETURNING (xmax = 0) AS inserted
             """,
             tenant_id,
-            contact["crm_person_id"],
+            crm_person_id,
             contact.get("crm_identity_id", "") or "",
             contact.get("display_name", "") or "",
             contact.get("first_name", "") or "",
@@ -584,6 +584,13 @@ async def list_crm_contacts(
 ) -> dict[str, Any]:
     """فهرست/جست‌وجوی مخاطبین سینک‌شده (نام، شماره، کد مشتری)."""
     like = f"%{q.strip()}%" if q.strip() else None
+    # ⭐ کف و سقف limit/offset: limit<=0 با LIMIT ALL کل جدول را برمی‌گرداند (DoS
+    # حافظه) و offset نامحدود هم اسکن سنگین می‌سازد.
+    try:
+        limit_n = max(1, min(int(limit), 200))
+        offset_n = min(max(int(offset), 0), 100_000)
+    except (TypeError, ValueError):
+        limit_n, offset_n = 50, 0
     async with pool.acquire() as conn:
         total = await conn.fetchval(
             """
@@ -609,8 +616,8 @@ async def list_crm_contacts(
             """,
             tenant_id,
             like,
-            min(int(limit), 200),
-            max(int(offset), 0),
+            limit_n,
+            offset_n,
         )
     return {
         "total": total,

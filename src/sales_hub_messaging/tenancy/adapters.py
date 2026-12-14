@@ -26,9 +26,14 @@ from sales_hub_messaging.domain.ports import (
     MessagingAdapter,
     PermanentSendError,
 )
+from sales_hub_messaging.net_guard import UrlValidationError, validate_outbound_url
 from sales_hub_messaging.tenancy import store
 
 logger = logging.getLogger(__name__)
+
+# کلیدهای مربوط به «مقصد شبکه» که مستأجر می‌تواند تنظیم کند ولی باید از گارد
+# SSRF عبور کنند (نه نقاط داخلی/خصوصی). بقیهٔ فیلدها فقط اعتبارنامه/سقف‌ها هستند.
+_NET_FIELDS = ("base_url", "proxy", "note_endpoint")
 
 
 def build_adapter(
@@ -135,6 +140,16 @@ def _overlay(defaults: Any, config: dict[str, Any]) -> Any:
             continue
         if isinstance(val, str) and val == "":
             continue  # رشتهٔ خالی = «تنظیم نشده» برای فیلدهای متنی
+        # ⭐ SSRF guard: base_url/proxy/note_endpoint از ورودی مستأجر فقط اگر به
+        # یک مقصد عمومی معتبر اشاره کنند پذیرفته می‌شوند (نه localhost/metadata).
+        if key in _NET_FIELDS and isinstance(val, str):
+            try:
+                validate_outbound_url(val, field=key)
+            except UrlValidationError as exc:
+                raise PermanentSendError(
+                    "tenant_adapter_ssrf",
+                    f"پیکربندی مستأجر نامعتبر است: {exc}",
+                ) from exc
         data[key] = val
     return type(defaults).model_validate(data)
 
@@ -160,7 +175,10 @@ class TenantAdapterRegistry:
         adapter = self._cache.get(key)
         if adapter is not None:
             return adapter
-        lock = self._locks.setdefault(key, asyncio.Lock())
+        lock = self._locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._locks[key] = lock
         async with lock:
             adapter = self._cache.get(key)  # double-check زیر قفل
             if adapter is not None:

@@ -34,6 +34,7 @@ from sales_hub_messaging.crm.payamgostar import PayamgostarCrmGateway
 from sales_hub_messaging.crm_sync.contacts import ContactSyncService
 from sales_hub_messaging.domain.enums import Channel
 from sales_hub_messaging.domain.ports import CrmError
+from sales_hub_messaging.net_guard import UrlValidationError, validate_outbound_url
 from sales_hub_messaging.sending import campaign, outbox
 from sales_hub_messaging.tenancy import store
 from sales_hub_messaging.tenancy.adapters import build_adapter
@@ -218,9 +219,29 @@ def build_onboarding_router(
             )
         if api_mode not in ("auto", "rest", "soap"):
             raise HTTPException(422, "api_mode باید auto | rest | soap باشد")
+        # ⭐ SSRF guard: مستأجر نمی‌تواند CRM را به سمت نقاط داخلی هدایت کند.
+        for _f, _v in (("base_url", base_url), ("wsdl_url", wsdl_url)):
+            if _v:
+                try:
+                    validate_outbound_url(_v, field=_f)
+                except UrlValidationError as exc:
+                    raise HTTPException(422, str(exc)) from exc
         crm_object_type_code = str(body.get("crm_object_type_code") or "")
-        verify_ssl = bool(body.get("verify_ssl", True))
+        # ⭐ verify_ssl از ورودی مستأجر نادیده گرفته می‌شود؛ TLS همیشه اجباری است
+        # تا یک attacker نتواند اعتبارنامهٔ CRM را در مسیر MITM کند. فقط در حالت
+        # توسعه (SHM_ALLOW_PRIVATE_NET) پیام راهنما می‌دهیم.
+        if bool(body.get("verify_ssl", True)) is False:
+            logger.warning(
+                "tenant=%s verify_ssl=False نادیده گرفته شد (TLS اجباری)",
+                tenant.id,
+            )
+        verify_ssl = True
         note_endpoint = str(body.get("note_endpoint") or "").strip()
+        if note_endpoint:
+            try:
+                validate_outbound_url(note_endpoint, field="note_endpoint")
+            except UrlValidationError as exc:
+                raise HTTPException(422, str(exc)) from exc
         person_type_key = str(body.get("person_type_key") or "").strip() or "person"
         await store.upsert_crm_config(
             pool,
@@ -252,9 +273,16 @@ def build_onboarding_router(
                 write_back_enabled=settings.crm.write_back_enabled,
             )
         )
+        # verify واقعی: auth + فراخوانی زنده + شمارش اشخاص (REST) یا WSDL (SOAP).
+        # مانند upsert_connection، خطای غیرمنتظره به‌جای 500 خاموش به ۴۰۰/۵۰۲
+        # تبدیل می‌شود و وضعیت UNVERIFIED با detail ساختاریافته ثبت می‌گردد.
+        ok, detail = False, ""
         try:
-            # verify واقعی: auth + فراخوانی زنده + شمارش اشخاص (REST) یا WSDL (SOAP)
             ok, detail = await gateway.verify_connection()
+        except CrmError as exc:
+            ok, detail = False, f"verify ناموفق: {exc}"
+        except Exception as exc:  # noqa: BLE001 — خطای ساخت آداپتور/شبکه
+            ok, detail = False, f"verify ناموفق: {exc}"
         finally:
             await gateway.close()
         await store.mark_crm_verified(pool, tenant.id, ok=ok, detail=detail)

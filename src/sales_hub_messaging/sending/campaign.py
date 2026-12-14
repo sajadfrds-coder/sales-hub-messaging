@@ -194,6 +194,12 @@ async def route_crm_audience(
 
     # ۴) تصمیم مسیر هر مخاطب
     seen_contact_ids: set[str] = set()
+    # ⭐ رفع باگ آمار/consent دوتایی: وقتی دو ردیف CRM همان شمارهٔ نرمال‌شده را
+    # دارند، ``sms_map`` (پیش از حلقه ساخته شده) ردیفِ تازه‌ثبت‌شده را نمی‌بیند
+    # و ردیف دوم دوباره register_contact + record_consent(GRANTED) را فراخوانی
+    # می‌کرد → آمار registered_sms/consent_granted_auto دوبرابر و دو رخداد consent
+    # تکراری. اکنون phone_hash دیده‌شده کوتاه‌می‌شود.
+    seen_phones: set[str] = set()
     targets: list[outbox.TargetIn] = []
     for row, phone, phone_hash in with_phone:
         identity = (row["crm_identity_id"] or "").strip()
@@ -217,13 +223,21 @@ async def route_crm_audience(
                 stats.skipped_blocked += 1
                 continue
             if existing is None:
+                # ⭐ شمارهٔ تکراری: اگر همین phone_hash در این کمپین قبلاً پردازش
+                # شده، ثبت/consent دوم را کوتاه کن (ON CONFLICT همان contact_id
+                # را برمی‌گرداند ولی رخداد consent تکراری ساخته می‌شد).
+                if phone_hash in seen_phones:
+                    stats.duplicates_merged += 1
+                    continue
                 # مخاطبِ پیامکی هنوز ثبت نشده — ثبتِ خودکار فقط با تصمیم صریح
                 # مستأجر (auto_consent) معنا دارد؛ بدون آن پیام هم نباید برود.
                 if not auto_consent:
                     stats.skipped_no_consent += 1
+                    seen_phones.add(phone_hash)
                     continue
                 if not apply:
                     stats.would_register_sms += 1
+                    seen_phones.add(phone_hash)
                     continue
                 contact_id = await outbox.register_contact(
                     pool,
@@ -235,6 +249,7 @@ async def route_crm_audience(
                     verify=True,
                     tenant_id=tenant_id,
                 )
+                seen_phones.add(phone_hash)
                 stats.registered_sms += 1
                 await outbox.record_consent(
                     pool, contact_id, ConsentEventType.GRANTED, source="campaign_auto_consent"
@@ -351,21 +366,33 @@ def parse_campaign_body(body: dict[str, Any]) -> CampaignSpec:
     """اعتبارسنجی/پارس بدنهٔ API کمپین — خطاها پیام فارسی روشن دارند."""
     message_text = str(body.get("message_text") or "").strip()
     files = []
+    # ⭐ گارد ورودی: storage_key باید مسیر نسبی بدون پیمایش والدین باشد (مکمل
+    # _resolve_storage_path در worker)؛ size_bytes هم کف/سقف می‌خورد تا مقدار
+    # مخرب، upload_timeout را بزرگ نکند (تقویت race reaper).
+    _MAX_FILE_BYTES = 2 * 1024 * 1024 * 1024  # 2GB — سقف سخیف
     for f in body.get("files") or []:
         try:
-            files.append(
-                outbox.FileIn(
-                    document_version_id=str(f["document_version_id"]),
-                    storage_key=str(f["storage_key"]),
-                    file_name=str(f["file_name"]),
-                    size_bytes=int(f["size_bytes"]),
-                )
-            )
-        except (KeyError, TypeError, ValueError) as exc:
+            sk = str(f["storage_key"])
+        except (KeyError, TypeError) as exc:
+            raise ValueError("فایل نامعتبر است (storage_key)") from exc
+        from pathlib import Path as _Path
+
+        if sk and (sk.startswith("/") or ".." in _Path(sk).parts):
             raise ValueError(
-                "فایل نامعتبر است "
-                f"(document_version_id/storage_key/file_name/size_bytes): {exc}"
-            ) from exc
+                "storage_key باید مسیر نسبی بدون پیمایش والدین باشد (مسیر مطلق/.. ممنوع)."
+            )
+        try:
+            raw_size = int(f["size_bytes"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError("فایل نامعتبر است (size_bytes)") from exc
+        files.append(
+            outbox.FileIn(
+                document_version_id=str(f["document_version_id"]),
+                storage_key=sk,
+                file_name=str(f["file_name"]),
+                size_bytes=max(0, min(raw_size, _MAX_FILE_BYTES)),
+            )
+        )
     if not files and not message_text:
         raise ValueError("حداقل یک فایل یا متن پیام الزامی است")
 
@@ -452,7 +479,7 @@ async def create_campaign(
     )
     payload["request_id"] = request_id
     payload["created"] = created
-    payload["view"] = await outbox.get_request_view(pool, request_id)
+    payload["view"] = await outbox.get_request_view(pool, request_id, tenant_id=tenant_id)
     return payload
 
 
@@ -604,5 +631,5 @@ async def send_to_single_contact(
         "contact_name": contact_row["display_name"],
         "platform": target_platform.value,
         "phone": normalized_phone,
-        "view": await outbox.get_request_view(pool, request_id),
+        "view": await outbox.get_request_view(pool, request_id, tenant_id=tenant_id),
     }

@@ -11,11 +11,12 @@ from __future__ import annotations
 
 import json
 import logging
+import secrets
 from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Response, status
 
-from sales_hub_messaging import __version__, security
+from sales_hub_messaging import security
 from sales_hub_messaging.api.onboarding import build_onboarding_router
 from sales_hub_messaging.api.webhooks import build_webhook_router
 from sales_hub_messaging.config import Settings
@@ -24,6 +25,11 @@ from sales_hub_messaging.sending import campaign, outbox
 from sales_hub_messaging.tenancy.store import SYSTEM_TENANT_ID, TenantNotFound, authenticate_api_key
 
 logger = logging.getLogger(__name__)
+
+
+def _token_matches(provided: str | None, expected: str) -> bool:
+    """مقایسهٔ ثابت‌زمانی توکن برای جلوگیری از timing attack."""
+    return bool(provided) and secrets.compare_digest(provided, expected)
 
 
 class _LazyPool:
@@ -63,7 +69,7 @@ def build_app(settings: Settings | None = None) -> FastAPI:
                     "برای محیط توسعه SHM_API__ALLOW_NO_AUTH=true تنظیم کنید.",
                 )
             return
-        if x_internal_token != settings.api.internal_token:
+        if not _token_matches(x_internal_token, settings.api.internal_token):
             raise HTTPException(status.HTTP_401_UNAUTHORIZED, "توکن داخلی نامعتبر است")
 
     async def require_requester(
@@ -72,7 +78,9 @@ def build_app(settings: Settings | None = None) -> FastAPI:
     ) -> Requester:
         """احراز هویت دووجهی: کلید API مستأجر (فاز R&D) یا توکن مدیر."""
         if x_api_key:
-            if settings.api.internal_token and x_internal_token == settings.api.internal_token:
+            if settings.api.internal_token and _token_matches(
+                x_internal_token, settings.api.internal_token
+            ):
                 pass  # مدیر همزمان کلید هم فرستاده → مدیر می‌ماند
             else:
                 try:
@@ -87,7 +95,7 @@ def build_app(settings: Settings | None = None) -> FastAPI:
                     "SHM_API__INTERNAL_TOKEN تنظیم نشده است؛ API غیرفعال است.",
                 )
             return Requester(admin=True, tenant_id=SYSTEM_TENANT_ID)
-        if x_internal_token != settings.api.internal_token:
+        if not _token_matches(x_internal_token, settings.api.internal_token):
             raise HTTPException(status.HTTP_401_UNAUTHORIZED, "احراز هویت الزامی است")
         return Requester(admin=True, tenant_id=SYSTEM_TENANT_ID)
 
@@ -117,9 +125,12 @@ def build_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/healthz", tags=["ops"])
     async def healthz() -> dict[str, Any]:
+        # ⭐ نشت نسخه را محدود می‌کنیم: /healthz عمومی است و ``__version__ به
+        # مهاجم برای تطبیق CVE شناخته‌شده کمک می‌کند. فقط وضعیت زنده‌بودن را
+        # برمی‌گرداند؛ جزئیات نسخه پشت require_token (در صورت نیاز) قرار گیرد.
         try:
             await app.state.pool.execute("SELECT 1")
-            return {"ok": True, "version": __version__, "db": True}
+            return {"ok": True, "db": True}
         except Exception:
             logger.warning("healthz: DB ping ناموفق", exc_info=True)
             raise HTTPException(503, "db unavailable") from None
@@ -177,19 +188,31 @@ def build_app(settings: Settings | None = None) -> FastAPI:
             else f"{requester.tenant_id}:{idempotency_key}"
         )
         try:
-            files = [
-                outbox.FileIn(
-                    document_version_id=f["document_version_id"],
-                    storage_key=f["storage_key"],
-                    file_name=f["file_name"],
-                    size_bytes=int(f["size_bytes"]),
+            from pathlib import Path as _Path
+
+            _MAX_FILE_BYTES = 2 * 1024 * 1024 * 1024
+            files = []
+            for f in body.get("files", []):
+                sk = str(f["storage_key"])
+                # ⭐ گارد ورودی storage_key (مکمل _resolve_storage_path در worker).
+                if sk and (sk.startswith("/") or ".." in _Path(sk).parts):
+                    raise HTTPException(
+                        422, "storage_key باید مسیر نسبی بدون پیمایش والدین باشد."
+                    )
+                files.append(
+                    outbox.FileIn(
+                        document_version_id=f["document_version_id"],
+                        storage_key=sk,
+                        file_name=f["file_name"],
+                        size_bytes=max(0, min(int(f["size_bytes"]), _MAX_FILE_BYTES)),
+                    )
                 )
-                for f in body.get("files", [])
-            ]
             targets = [
                 outbox.TargetIn(platform=Channel(t["platform"]), contact_id=t["contact_id"])
                 for t in body.get("targets", [])
             ]
+        except HTTPException:
+            raise
         except (KeyError, ValueError, TypeError) as exc:
             raise HTTPException(422, f"بدنهٔ درخواست نامعتبر: {exc}") from exc
 
@@ -216,7 +239,9 @@ def build_app(settings: Settings | None = None) -> FastAPI:
 
         if not created:
             response.status_code = status.HTTP_200_OK
-        view = await outbox.get_request_view(app.state.pool, request_id)
+        view = await outbox.get_request_view(
+            app.state.pool, request_id, tenant_id=requester.tenant_id
+        )
         return {"created": created, **(view or {})}
 
     @app.post("/api/v1/send-requests/{request_id}/confirm", tags=["sending"])

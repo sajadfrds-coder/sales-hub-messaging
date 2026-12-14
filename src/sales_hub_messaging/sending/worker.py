@@ -45,6 +45,28 @@ from sales_hub_messaging.tenancy.store import get_bot_username
 logger = logging.getLogger(__name__)
 
 CONTACT_MIN_GAP_S = 2.0
+# پنجرهٔ نگه‌داری کش _last_send — ورودی‌های قدیمی‌تر از این مدت هرود می‌شوند
+# تا حافظهٔ worker در کارزارهای بزرگ یا طولانی‌مدت بدون محدود رشد نکند.
+_PACE_PRUNE_S = 3600.0
+
+
+def _resolve_storage_path(root: str, storage_key: str) -> Path:
+    """محدود کردن مسیر فایل پیوست به ریشهٔ storage.
+
+    ⭐ امنیتی: ``storage_key`` از بدنهٔ درخواست کاربر می‌آید و بدون اعتبارسنجی،
+    ``Path(root) / "/etc/passwd"`` مستقیماً به مسیر مطلق تبدیل می‌شود (خروج از
+    ریشه). یک مستأجر می‌توانست هر فایل خواندنی توسط فرآیند worker را به گیرنده‌ای
+    که کنترل می‌کند نشت دهد. اینجا کلید را resolve کرده و مطمئن می‌شویم زیر root
+    باقی می‌ماند.
+    """
+    base = Path(root).resolve()
+    candidate = (base / str(storage_key)).resolve()
+    if base != candidate and base not in candidate.parents:
+        raise PermanentSendError(
+            "invalid_storage_key",
+            "storage_key از ریشهٔ storage خارج می‌شود.",
+        )
+    return candidate
 
 
 class _AdapterProvider:
@@ -184,9 +206,27 @@ class SendWorker:
                 bot_username = await self._bot_username(tenant_id, channel)
                 if bot_username:
                     caption = append_start_link(caption, channel, bot_username, item["ref_code"])
+            # ⭐ re-check رضایت در لحظهٔ ارسال: claim بررسی کرد ولی بین claim و
+            # فراخوانی API فاصله (pacing/قفل کانال) افتاده؛ اگر مشتری رضایتش را
+            # لغو کرده، ارسال لغو می‌شود (compliance/opt-out).
+            contact_id = str(item["contact_id"]) if item.get("contact_id") else ""
+            if contact_id and not await outbox.consent_active(self._pool, contact_id):
+                logger.info(
+                    "consent revoked before send ref=%s — cancelling", item["ref_code"]
+                )
+                await self._record(
+                    item, started, t0, "CANCELLED",
+                    PermanentSendError(
+                        "consent_revoked", "رضایت گیرنده پیش از ارسال لغو شد."
+                    ),
+                    result=None,
+                )
+                return
             idem = str(item["id"])
             if item["kind"] == "document":
-                file_path = Path(self._settings.storage.root) / item["storage_key"]
+                file_path = _resolve_storage_path(
+                    self._settings.storage.root, item["storage_key"]
+                )
                 result = await adapter.send_document(
                     handle, file_path, caption, idempotency_key=idem
                 )
@@ -316,12 +356,22 @@ class SendWorker:
         «یک گیرنده» حداقل ۲ ثانیه فاصله تا بله/SMS.ir اسپم تشخیص ندهد.
         """
         ch_key = (tenant_id, channel)
-        lock = self._channel_locks.setdefault(ch_key, asyncio.Lock())
+        lock = self._channel_locks.get(ch_key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._channel_locks[ch_key] = lock
         min_interval = float(
             getattr(adapter, "min_interval_s", None) or self._min_interval(channel)
         )
         async with lock:
             now = time.monotonic()
+            # هرود دوره‌ای ورودی‌های قدیمی _last_send برای جلوگیری از رشد نامحدود
+            # حافظه در کارزارهای بزرگ/طولانی (هر فراخوانی فقط یک پیمایش سبک).
+            if len(self._last_send) > 4096:
+                cutoff = now - _PACE_PRUNE_S
+                stale = [k for k, v in self._last_send.items() if v < cutoff]
+                for k in stale:
+                    del self._last_send[k]
             # فاصله per-channel
             last_ch = self._last_send.get(ch_key)
             wait = max(0.0, (last_ch + min_interval) - now) if last_ch else 0.0
@@ -371,12 +421,14 @@ class SendWorker:
                     username = await get_bot_username(self._pool, tenant_id, Channel.BALE)
             except Exception:
                 logger.warning("خواندن bot_username ناموفق بود", exc_info=True)
-                return None  # cache نشود؛ retry بعدی
+                return None  # cache نشود؛ خطای موقت، retry بعدی
         else:
             username = self._static_bot_username(channel)
             if not username and channel in (Channel.BALE_SAFIR, Channel.SMSIR):
                 username = self._static_bot_username(Channel.BALE)
-            self._bot_usernames[key] = username
+        # موفقیت (حتی None قطعی) cache می‌شود تا در کارزارهای بزرگ پرس‌وجوی DB
+        # تکرار نشود؛ فقط مسیر خطا (بالا) بدون cache برمی‌گردد.
+        self._bot_usernames[key] = username
         return username
 
     def _static_bot_username(self, channel: Channel) -> str | None:
