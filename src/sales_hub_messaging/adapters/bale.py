@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -48,13 +49,23 @@ logger = logging.getLogger(__name__)
 MAX_TEXT_CHARS = 4096  # مستند رسمی: text بین ۱ تا ۴۰۹۶ کاراکتر
 FILE_ID_CACHE_MAX = 128  # سقف کش file_id (رفع باگ بی‌سقف بودن حافظهٔ worker)
 
+_ANCHOR_RE = re.compile(r"<a\s+[^>]*href\s*=", re.IGNORECASE)
+
 
 @dataclass(slots=True)
 class _Stat:
-    """پوشال minimalist برای ارسال size به _bootstrap_file_id (که فقط size می‌خواهد)."""
+    """پوشال minimalist برای ارسال size+mtime به _bootstrap_file_id."""
 
     st_size: int
     st_mtime_ns: int = 0
+
+
+def _stat_for_bootstrap(file_path: Path, size_bytes: int) -> _Stat:
+    """استخراج mtime واقعی برای cache key (جلوگیری از stale cache)."""
+    try:
+        return _Stat(size_bytes, file_path.stat().st_mtime_ns)
+    except OSError:
+        return _Stat(size_bytes, 0)
 
 
 class BaleAdapter(MessagingAdapter, BaseHttpAdapter):
@@ -119,7 +130,9 @@ class BaleAdapter(MessagingAdapter, BaseHttpAdapter):
         self.capabilities.check_document_size(size_bytes)
         if self._business:
             # مستند API کسب‌وکاری: ارسال فایل فقط با file_id (نه multipart/URL)
-            file_id = await self._bootstrap_file_id(file_path, _Stat(size_bytes))
+            file_id = await self._bootstrap_file_id(
+                file_path, _stat_for_bootstrap(file_path, size_bytes)
+            )
             try:
                 payload: dict = {"chat_id": to, "document": file_id}
                 if caption:
@@ -187,7 +200,8 @@ class BaleAdapter(MessagingAdapter, BaseHttpAdapter):
             return False, f"getMe ناموفق: {exc}"
         if not body.get("ok"):
             return False, f"getMe پاسخ ناموفق داد: {body.get('description') or body}"
-        result = body.get("result") or {}
+        raw_result = body.get("result")
+        result = raw_result if isinstance(raw_result, dict) else {}
         username = result.get("username") or result.get("first_name") or "?"
         lane = "کسب‌وکاری" if self._business else "معمولی"
         return True, f"توکن بله معتبر است (بازو @{username} — لاین {lane})"
@@ -248,8 +262,17 @@ class BaleAdapter(MessagingAdapter, BaseHttpAdapter):
         بله زیرمجموعه‌ای از HTML را پشتیبانی می‌کند: <b>, <i>, <a href>,
         <code>, <pre>. اگه متن این تگ‌ها را دارد، بدون parse_mode به‌صورت
         متن خام نمایش می‌شود و لینک‌ها clickable نیستند (مشکل لینک استارت).
+
+        رفع باگ: نسخهٔ قبلی از substring ساده استفاده می‌کرد و false positive
+        می‌داد (مثلاً متن «compare <a and b>» → parse_mode=HTML → 400).
+        اکنون anchor با href و تگ‌های باز/بسته هم‌نام چک می‌شوند.
         """
-        return any(tag in text for tag in ("<b>", "<i>", "<a ", "<a>", "<code>", "<pre>"))
+        if _ANCHOR_RE.search(text):
+            return True
+        for o, c in (("<b>", "</b>"), ("<i>", "</i>"), ("<code>", "</code>"), ("<pre>", "</pre>")):
+            if o in text and c in text:
+                return True
+        return False
 
     @staticmethod
     def _result(body: dict) -> AdapterResult:
@@ -338,9 +361,19 @@ def _retry_after(body: dict) -> int | None:
         return None
 
 
-def _body_error(body: dict) -> PermanentSendError:
+def _body_error(body: dict) -> Exception:
+    """رفع باگ: body-level 429/5xx باید retry شود، نه Permanent."""
     error_code = body.get("error_code") or "unknown"
     description = str(body.get("description", ""))[:300]
+    if error_code == 429:
+        return TransientSendError(
+            "bale_rate_limited", description,
+            retry_after_s=_retry_after(body), detail={"body": _strip_chat(body)},
+        )
+    if isinstance(error_code, int) and error_code >= 500:
+        return TransientSendError(
+            f"bale_{error_code}", description, detail={"body": _strip_chat(body)},
+        )
     return PermanentSendError(f"bale_{error_code}", description, detail={"body": _strip_chat(body)})
 
 
