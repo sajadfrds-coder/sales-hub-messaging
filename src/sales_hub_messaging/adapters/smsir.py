@@ -32,12 +32,14 @@ from sales_hub_messaging.domain.ports import (
     AdapterResult,
     MessagingAdapter,
     PermanentSendError,
+    TransientSendError,
     UnknownSendError,
 )
 
 logger = logging.getLogger(__name__)
 
-_PHONE_RE = re.compile(r"^98\d{10}$")
+_PHONE_RE = re.compile(r"^989\d{9}$")  # موبایل ایران: 98 + 9 + 9 رقم
+MAX_SMS_TEXT_CHARS = 918  # 6×153 (GSM) یا 6×67 (UCS-2 فارسی) — سقف محافظه‌کارانه
 
 
 def to_smsir_mobile(raw: str) -> str:
@@ -45,20 +47,25 @@ def to_smsir_mobile(raw: str) -> str:
 
     ورودی‌های پذیرفتنی: ``09121234567``، ``+989121234567``، ``00989121234567``،
     ``989121234567``، ``9121234567``. هر چیز دیگر → PermanentSendError.
+    ارقام فارسی (۰۹۱۲…) و عربی (٠٩١٢…) هم پذیرفته می‌شوند.
     """
-    digits = re.sub(r"\D", "", str(raw))
+    # نرمال‌سازی ارقام فارسی/عربی به لاتین
+    persian_digits = "۰۱۲۳۴۵۶۷۸۹"
+    arabic_digits = "٠١٢٣٤٥٦٧٨٩"
+    trans = str.maketrans(persian_digits + arabic_digits, "0123456789" * 2)
+    digits = re.sub(r"\D", "", str(raw).translate(trans))
     if digits.startswith("0098"):
         digits = "98" + digits[4:]
     elif digits.startswith("98") and len(digits) == 12:
         pass
     elif digits.startswith("0") and len(digits) == 11:
         digits = "98" + digits[1:]
-    elif len(digits) == 10 and digits.startswith("9"):
+    elif len(digits) == 10 and digits.startswith("9") and not digits.startswith("98"):
         digits = "98" + digits
     if not _PHONE_RE.fullmatch(digits):
         raise PermanentSendError(
             "smsir_invalid_phone",
-            f"شمارهٔ موبایل «{raw}» به فرمت قابل قبول SMS.ir (09 + ۹ رقم) تبدیل نشد.",
+            f"شمارهٔ موبایل «{raw}» به فرمت قابل قبول SMS.ir (989 + ۹ رقم) تبدیل نشد.",
         )
     return "0" + digits[2:]
 
@@ -93,18 +100,20 @@ class SmsIrAdapter(MessagingAdapter, BaseHttpAdapter):
         """ارسال پیامک متنی — POST /v1/send/bulk/ (مطابق پکیج رسمی IPeCompany).
 
         ⚠️ SMS.ir idempotency سمت سرور ندارد — هر فراخوانی = یک پیامک = کسر اعتبار.
-        بنابراین:
-          * خطای timeout/شبکه → UnknownSendError (نه Transient) تا retry خودکار
-            نشود و اعتبار اضافی کسر نشود. پیام ممکن است رسیده باشد؛ reconcile
-            انسانی لازم است.
-          * خطای body-level (status != 1) → PermanentSendError (بدون retry).
-          * خطای HTTP 401/403 → PermanentSendError (بدون retry).
-          * خطای HTTP 5xx → UnknownSendError (پیام ممکن است رسیده باشد).
-          * خطای HTTP 4xx (غیر 401/403) → PermanentSendError (بدون retry).
-
-        این نگاشت تضمین می‌کند که به ازای هر درخواست ارسال، حداکثر یک کسر
-        اعتبار رخ دهد — نه چند بار.
+        نگاشت خطاها تضمین می‌کند که حداکثر یک کسر اعتبار به ازای هر درخواست رخ دهد:
+          * خطای HTTP 5xx → UnknownSendError (بدون retry؛ پیام ممکن است رسیده باشد)
+          * خطای timeout/شبکه → UnknownSendError (همان)
+          * خطای HTTP 429 → TransientSendError (retry بی‌خطر؛ پیام هنوز ارسال نشده)
+          * خطای HTTP 401/403 → PermanentSendError (بدون retry)
+          * سایر HTTP 4xx → PermanentSendError (بدون retry)
+          * پاسخ status != 1 → PermanentSendError (بدون retry)
         """
+        if len(text) > MAX_SMS_TEXT_CHARS:
+            raise PermanentSendError(
+                "smsir_text_too_long",
+                f"متن پیام {len(text)} کاراکتر است؛ سقف SMS.ir {MAX_SMS_TEXT_CHARS} "
+                f"کاراکتر است (هر ۶۷ کاراکتر فارسی = ۱ پیامک = ۱ کسر اعتبار).",
+            )
         mobile = to_smsir_mobile(to)
         body: dict[str, Any] = {
             "lineNumber": self._line,
@@ -114,37 +123,34 @@ class SmsIrAdapter(MessagingAdapter, BaseHttpAdapter):
         try:
             response = await self._post("v1/send/bulk/", json=body)
         except _HttpError as exc:
+            # http_base فقط 4xx (غیر 429) را به‌عنوان _HttpError پرتاب می‌کند.
             if exc.status_code in (401, 403):
                 raise PermanentSendError(
                     "smsir_unauthorized",
                     f"کلید API پنل SMS.ir نامعتبر است (HTTP {exc.status_code}).",
                 ) from exc
-            if exc.status_code == 429:
-                # Rate limit — retry بی‌خطر است چون پیام هنوز ارسال نشده.
-                from sales_hub_messaging.domain.ports import TransientSendError
-                raise TransientSendError(
-                    "smsir_rate_limited",
-                    "محدودیت نرخ SMS.ir (429)؛ retry امن است.",
-                    retry_after_s=60,
-                    detail=exc.detail,
-                ) from exc
-            if exc.status_code >= 500:
-                # 5xx: سرور خطا داده ولی پیام ممکن است ارسال شده باشد.
-                # UnknownSendError = بدون retry خودکار (جلوگیری از کسر اعتبار مضاعف).
-                raise UnknownSendError(
-                    "smsir_server_error",
-                    f"خطای سرور SMS.ir (HTTP {exc.status_code})؛ "
-                    f"پیام ممکن است ارسال شده باشد. بدنه: {_safe_body_text(exc)}",
-                ) from exc
-            # سایر 4xx = قطعی (بدون retry)
             raise PermanentSendError(
                 f"smsir_http_{exc.status_code}",
                 f"خطای HTTP پنل SMS.ir: {exc}",
                 detail=exc.detail,
             ) from exc
+        except TransientSendError as exc:
+            # http_base 429 و 5xx را به‌عنوان TransientSendError پرتاب می‌کند.
+            # 429 = rate limit → retry بی‌خطر (پیام هنوز ارسال نشده).
+            # 5xx/timeout = پیام ممکن است ارسال شده باشد → UnknownSendError (بدون retry).
+            if exc.code == "rate_limited":
+                raise  # TransientSendError با retry_after از هدر
+            # 5xx یا transport error → UnknownSendError (جلوگیری از کسر اعتبار مضاعف)
+            raise UnknownSendError(
+                "smsir_server_error",
+                f"خطای سرور/شبکه SMS.ir ({exc.code})؛ "
+                f"پیام ممکن است ارسال شده باشد. {exc}",
+            ) from exc
+        except UnknownSendError:
+            # timeout از http_base → مستقیماً propagates (بدون retry)
+            raise
         status = response.get("status")
         if status != 1:
-            # وضعیت‌های پنل: اعتبار ناکافی/شمارهٔ مسدود/خط نامعتبر/… — قطعی.
             raise PermanentSendError(
                 f"smsir_status_{status}",
                 f"خطای پنل SMS.ir (status={status}): "
@@ -192,13 +198,12 @@ class SmsIrAdapter(MessagingAdapter, BaseHttpAdapter):
 
     # ---------------------------------------------------------------- helpers
 
-    async def _get(self, path: str) -> dict[str, Any]:
-        """GET ساده برای credit/line — با همان نقشهٔ خطای پایه (http_base._get)."""
-        return await super()._get(path)
-
     @staticmethod
     def _result(response: dict[str, Any]) -> AdapterResult:
-        """استخراج شناسهٔ پیام — پنل packId/messageIds با چند املا برمی‌گرداند."""
+        """استخراج شناسهٔ پیام — پنل packId/messageIds با چند املا برمی‌گرداند.
+
+        رفع باگ: نبود message_id در پاسخ status=1 غیرمنتظره است → UnknownSendError.
+        """
         data = response.get("data") or {}
         if not isinstance(data, dict):
             data = {}
@@ -213,8 +218,13 @@ class SmsIrAdapter(MessagingAdapter, BaseHttpAdapter):
                 if data.get(key) is not None:
                     message_id = data.get(key)
                     break
+        if message_id is None:
+            raise UnknownSendError(
+                "smsir_no_message_id",
+                "پاسخ SMS.ir status=1 است ولی شناسه پیام ندارد؛ وضعیت مبهم است.",
+            )
         return AdapterResult(
-            external_message_id=str(message_id) if message_id is not None else None,
+            external_message_id=str(message_id),
             sent_at=datetime.now(UTC),
             raw={"status": response.get("status"), "data": data},
         )
@@ -229,9 +239,3 @@ def _extract_credit(body: dict[str, Any]) -> str:
     if body.get("credit") is not None:
         return str(body["credit"])
     return "نامشخص"
-
-
-def _safe_body_text(exc: _HttpError) -> str:
-    """استخراج متن کوتاه از بدنهٔ خطا برای لاگ."""
-    body = exc.body or {}
-    return str(body.get("message") or body.get("Message") or str(body))[:200]
