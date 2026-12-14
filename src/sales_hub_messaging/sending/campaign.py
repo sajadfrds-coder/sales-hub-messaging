@@ -148,21 +148,28 @@ async def route_crm_audience(
                 WHERE tenant_id = $1 AND platform = $2
                   AND status = 'VERIFIED' AND consent_status = 'GRANTED'
                   AND started_at IS NOT NULL
+                ORDER BY started_at ASC, created_at ASC
                 """,
                 tenant_id,
                 bot_channel.value,
             )
-            bot_map = {
-                str(r["crm_identity_id"]): str(r["id"])
-                for r in bot_rows
-                if r["crm_identity_id"]  # identity خالی = ورود ممنوع (باگ «همیشه یک نفر»)
-            }
+            bot_map: dict[str, str] = {}
+            for r in bot_rows:
+                key = str(r["crm_identity_id"]) if r["crm_identity_id"] else ""
+                if key and key not in bot_map:
+                    bot_map[key] = str(r["id"])
 
         # ۳) مخاطبان دارای موبایل + نقشهٔ مخاطبین پیامکی موجود (بر اساس hash)
+        from sales_hub_messaging.adapters.bale_safir import normalize_phone
         with_phone: list[tuple[asyncpg.Record, str, str]] = []
         for row in rows:
-            phone = (row["mobile_phone"] or "").strip()
-            if not phone:
+            raw_phone = (row["mobile_phone"] or "").strip()
+            if not raw_phone:
+                stats.skipped_no_phone += 1
+                continue
+            try:
+                phone = normalize_phone(raw_phone)
+            except Exception:  # noqa: BLE001 — شمارهٔ نامعتبر skip می‌شود
                 stats.skipped_no_phone += 1
                 continue
             with_phone.append((row, phone, security.lookup_hash(phone)))
@@ -189,7 +196,7 @@ async def route_crm_audience(
     seen_contact_ids: set[str] = set()
     targets: list[outbox.TargetIn] = []
     for row, phone, phone_hash in with_phone:
-        identity = (row["crm_identity_id"] or row["crm_person_id"] or "").strip()
+        identity = (row["crm_identity_id"] or "").strip()
         # ⚠️ رفع باگ «همیشه به یک نفر می‌رود»: اگر identity خالی باشد، نباید
         # در bot_map جستجو شود — در غیر این صورت همهٔ مخاطبین بدون identity
         # به همان یک مخاطبی که identity خالی دارد و بات را استارت کرده نگاشت
@@ -490,7 +497,7 @@ async def send_to_single_contact(
         raise ValueError(f"مخاطب با crm_person_id={crm_person_id} یافت نشد")
 
     phone = (contact_row["mobile_phone"] or "").strip()
-    identity = (contact_row["crm_identity_id"] or contact_row["crm_person_id"] or "").strip()
+    identity = (contact_row["crm_identity_id"] or "").strip()
 
     if not phone:
         raise ValueError(
@@ -517,6 +524,8 @@ async def send_to_single_contact(
                   AND crm_identity_id = $3
                   AND status = 'VERIFIED' AND consent_status = 'GRANTED'
                   AND started_at IS NOT NULL
+                ORDER BY started_at ASC, created_at ASC
+                LIMIT 1
                 """,
                 tenant_id,
                 bot_channel.value,
