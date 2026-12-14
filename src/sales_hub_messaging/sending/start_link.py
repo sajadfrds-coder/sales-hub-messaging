@@ -47,7 +47,8 @@ def build_start_link(platform: Channel, bot_username: str, ref_code: str | None 
     else:  # pragma: no cover — کانال جدید
         raise ValueError(f"برای کانال {platform} لینک استارت تعریف نشده است.")
     if payload and platform in (
-        Channel.BALE, Channel.BALE_SAFIR, Channel.SMSIR, Channel.TELEGRAM_BOT
+        Channel.BALE, Channel.BALE_SAFIR, Channel.SMSIR,
+        Channel.TELEGRAM_BOT, Channel.TELEGRAM_USER,
     ):
         return f"{base}?start={payload}"
     return base
@@ -74,6 +75,9 @@ def append_start_link(
     return f"{message}{block}"
 
 
+_SENTINEL = object()
+
+
 def needs_start_link(item: Any) -> bool:
     """آیا این آیتم صف به لینک استارت نیاز دارد؟
 
@@ -85,12 +89,14 @@ def needs_start_link(item: Any) -> bool:
     ۵ بار پشت‌سرهم لینک استارت برای یک گیرنده می‌فرستد (رفع اسپم).
     نبود کلید = رفتار پیشین (الصاق) تا فراخواننده‌های قدیمی نشکنند.
     """
-    if hasattr(item, "get"):  # dict
-        value = item.get("contact_started_at")
-        first = item.get("is_first_item", True)
-    elif "contact_started_at" in item:  # asyncpg.Record
+    getter = getattr(item, "get", None)
+    if callable(getter):
+        value = getter("contact_started_at", _SENTINEL)
+    elif "contact_started_at" in item:
         value = item["contact_started_at"]
-        first = item.get("is_first_item", True)
-    else:  # نبود ستون (استقرار بدون migration 003) — لینک الصاق نمی‌شود
-        return False
+    else:
+        value = _SENTINEL
+    if value is _SENTINEL:
+        return False  # column missing → don't append
+    first = getter("is_first_item", True) if callable(getter) else True
     return value is None and bool(first)
