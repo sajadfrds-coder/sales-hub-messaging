@@ -32,6 +32,7 @@ from sales_hub_messaging.domain.ports import (
     AdapterResult,
     MessagingAdapter,
     PermanentSendError,
+    UnknownSendError,
 )
 
 logger = logging.getLogger(__name__)
@@ -91,9 +92,18 @@ class SmsIrAdapter(MessagingAdapter, BaseHttpAdapter):
     ) -> AdapterResult:
         """ارسال پیامک متنی — POST /v1/send/bulk/ (مطابق پکیج رسمی IPeCompany).
 
-        ``idempotency_key``: پنل SMS.ir idempotency سمت سرور ندارد؛ فقط برای
-        انطباق قرارداد است و ارسال مجدد خودکارِ خطای موقت توسط صف مدیریت
-        می‌شود (خطای body-level قطعی است و retry نمی‌شود).
+        ⚠️ SMS.ir idempotency سمت سرور ندارد — هر فراخوانی = یک پیامک = کسر اعتبار.
+        بنابراین:
+          * خطای timeout/شبکه → UnknownSendError (نه Transient) تا retry خودکار
+            نشود و اعتبار اضافی کسر نشود. پیام ممکن است رسیده باشد؛ reconcile
+            انسانی لازم است.
+          * خطای body-level (status != 1) → PermanentSendError (بدون retry).
+          * خطای HTTP 401/403 → PermanentSendError (بدون retry).
+          * خطای HTTP 5xx → UnknownSendError (پیام ممکن است رسیده باشد).
+          * خطای HTTP 4xx (غیر 401/403) → PermanentSendError (بدون retry).
+
+        این نگاشت تضمین می‌کند که به ازای هر درخواست ارسال، حداکثر یک کسر
+        اعتبار رخ دهد — نه چند بار.
         """
         mobile = to_smsir_mobile(to)
         body: dict[str, Any] = {
@@ -109,6 +119,24 @@ class SmsIrAdapter(MessagingAdapter, BaseHttpAdapter):
                     "smsir_unauthorized",
                     f"کلید API پنل SMS.ir نامعتبر است (HTTP {exc.status_code}).",
                 ) from exc
+            if exc.status_code == 429:
+                # Rate limit — retry بی‌خطر است چون پیام هنوز ارسال نشده.
+                from sales_hub_messaging.domain.ports import TransientSendError
+                raise TransientSendError(
+                    "smsir_rate_limited",
+                    "محدودیت نرخ SMS.ir (429)؛ retry امن است.",
+                    retry_after_s=60,
+                    detail=exc.detail,
+                ) from exc
+            if exc.status_code >= 500:
+                # 5xx: سرور خطا داده ولی پیام ممکن است ارسال شده باشد.
+                # UnknownSendError = بدون retry خودکار (جلوگیری از کسر اعتبار مضاعف).
+                raise UnknownSendError(
+                    "smsir_server_error",
+                    f"خطای سرور SMS.ir (HTTP {exc.status_code})؛ "
+                    f"پیام ممکن است ارسال شده باشد. بدنه: {_safe_body_text(exc)}",
+                ) from exc
+            # سایر 4xx = قطعی (بدون retry)
             raise PermanentSendError(
                 f"smsir_http_{exc.status_code}",
                 f"خطای HTTP پنل SMS.ir: {exc}",
@@ -201,3 +229,9 @@ def _extract_credit(body: dict[str, Any]) -> str:
     if body.get("credit") is not None:
         return str(body["credit"])
     return "نامشخص"
+
+
+def _safe_body_text(exc: _HttpError) -> str:
+    """استخراج متن کوتاه از بدنهٔ خطا برای لاگ."""
+    body = exc.body or {}
+    return str(body.get("message") or body.get("Message") or str(body))[:200]
