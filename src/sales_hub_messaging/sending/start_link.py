@@ -68,6 +68,8 @@ def append_start_link(
         # نایم: متن بلند است — بلوک را جایگزین انتهای پیام نمی‌کنیم؛
         # پیام جدا در صف همان مشکل کلد-استارت را دارد، پس اولویت با لینک است.
         keep = 4096 - len(block)
+        if keep <= 0:
+            return block[:4096]
         message = message[:keep].rstrip()
     return f"{message}{block}"
 

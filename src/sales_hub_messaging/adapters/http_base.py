@@ -77,7 +77,7 @@ class BaseHttpAdapter:
                 read_timeout_s, connect=connect_timeout_s, pool=connect_timeout_s
             ),
             headers={"User-Agent": "SalesHub-Messaging/0.1", **(default_headers or {})},
-            follow_redirects=True,
+            follow_redirects=False,  # L6: API endpoints نباید redirect کنند
         )
 
     async def close(self) -> None:
@@ -125,13 +125,14 @@ class BaseHttpAdapter:
         files: dict[str, Any] | None = None,
         timeout_s: float | None = None,
     ) -> dict[str, Any]:
-        request_timeout = (
-            httpx.Timeout(timeout_s, connect=5.0, pool=5.0) if timeout_s else None
-        )
+        # وقتی timeout_s نداریم، timeout را اصلا پاس نمی‌دهیم تا httpx
+        # از timeout پیش‌فرض کلاینت (25s read / 5s connect) استفاده کند.
+        # نسخهٔ قبلی timeout=None پاس می‌داد که ALL TIMEOUTS را غیرفعال می‌کرد.
+        kwargs: dict[str, Any] = {"json": json, "data": data, "files": files}
+        if timeout_s:
+            kwargs["timeout"] = httpx.Timeout(timeout_s, connect=5.0, pool=5.0)
         try:
-            response = await self._client.post(
-                path, json=json, data=data, files=files, timeout=request_timeout
-            )
+            response = await self._client.post(path, **kwargs)
         except httpx.ConnectTimeout as exc:
             raise TransientSendError("connect_timeout", str(exc)) from exc
         except httpx.ConnectError as exc:
