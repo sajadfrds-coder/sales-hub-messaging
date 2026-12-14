@@ -88,7 +88,7 @@ class SmsIrAdapter(MessagingAdapter, BaseHttpAdapter):
                 "ACCEPT": "application/json",
             },
         )
-        self._line = settings.line_number
+        self._line = str(settings.line_number)
         # نرخ ارسال به تفکیک مستأجر (SendWorker._pace این را می‌خواند)
         self.min_interval_s = settings.min_interval_s
 
@@ -108,6 +108,11 @@ class SmsIrAdapter(MessagingAdapter, BaseHttpAdapter):
           * سایر HTTP 4xx → PermanentSendError (بدون retry)
           * پاسخ status != 1 → PermanentSendError (بدون retry)
         """
+        if not isinstance(text, str) or not text.strip():
+            raise PermanentSendError(
+                "smsir_empty_text",
+                "متن پیام خالی است؛ پیامک واقعی به متن غیرخالی نیاز دارد.",
+            )
         if len(text) > MAX_SMS_TEXT_CHARS:
             raise PermanentSendError(
                 "smsir_text_too_long",
@@ -139,8 +144,11 @@ class SmsIrAdapter(MessagingAdapter, BaseHttpAdapter):
             # 429 = rate limit → retry بی‌خطر (پیام هنوز ارسال نشده).
             # 5xx/timeout = پیام ممکن است ارسال شده باشد → UnknownSendError (بدون retry).
             if exc.code == "rate_limited":
-                raise  # TransientSendError با retry_after از هدر
-            # 5xx یا transport error → UnknownSendError (جلوگیری از کسر اعتبار مضاعف)
+                raise  # 429 → retry با retry_after
+            if exc.code in ("connect_timeout", "connect_error", "pool_timeout"):
+                # درخواست هرگز به سرور نرسیده → retry بی‌خطر (هیچ کسر اعتباری رخ نداده)
+                raise
+            # 5xx → پیام ممکن است در سمت سرور ثبت شده باشد → UNKNOWN (منع retry خودکار)
             raise UnknownSendError(
                 "smsir_server_error",
                 f"خطای سرور/شبکه SMS.ir ({exc.code})؛ "
@@ -150,7 +158,7 @@ class SmsIrAdapter(MessagingAdapter, BaseHttpAdapter):
             # timeout از http_base → مستقیماً propagates (بدون retry)
             raise
         status = response.get("status")
-        if status != 1:
+        if str(status) != "1":
             raise PermanentSendError(
                 f"smsir_status_{status}",
                 f"خطای پنل SMS.ir (status={status}): "
@@ -177,9 +185,10 @@ class SmsIrAdapter(MessagingAdapter, BaseHttpAdapter):
     async def health_check(self) -> bool:
         try:
             body = await self._get("v1/credit/")
-        except Exception:  # noqa: BLE001 — هر خطایی یعنی کانال ناسالم است
+        except Exception:
+            logger.warning("smsir health_check ناموفق بود", exc_info=True)
             return False
-        return body.get("status") == 1
+        return str(body.get("status")) == "1"
 
     async def verify_credentials(self) -> tuple[bool, str]:
         """تأیید کلید API با GET /v1/credit/ — بدون مصرف اعتبار ارسال."""
@@ -191,7 +200,7 @@ class SmsIrAdapter(MessagingAdapter, BaseHttpAdapter):
             return False, f"تأیید ناموفق: HTTP {exc.status_code}: {exc}"
         except Exception as exc:  # noqa: BLE001
             return False, f"تأیید ناموفق: {exc}"
-        if body.get("status") != 1:
+        if str(body.get("status")) != "1":
             return False, f"کلید معتبر نیست؛ پاسخ پنل: {body.get('message') or body}"
         credit = _extract_credit(body)
         return True, f"کلید SMS.ir معتبر است (اعتبار پنل: {credit})"
