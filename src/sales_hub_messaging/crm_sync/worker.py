@@ -1,9 +1,15 @@
-"""CrmSyncWorker — صف مستقل همگام‌سازی سابقه با پیام‌گستر.
+"""CrmSyncWorker — تخلیهٔ صف قدیمیِ همگام‌سازی سابقه (no-op drain).
 
-⚠️ قاعدهٔ طلایی (FR-036 / AT-12):
-این worker فقط جدول ``crm_activity_sync`` را می‌بیند. اگر ثبت BusinessNote
-خطا بدهد، همین صف با backoff تلاش می‌کند؛ «ارسال پیام» هرگز تکرار نمی‌شود.
-خطاهای قطعی SOAP پس از اتمام سقف تلاش به NEEDS_REVIEW می‌روند (هشدار اپراتور).
+⭐ خواستهٔ کاربر: «سینک فقط بخواند، هیچ‌جا به پیام‌گستر دست نزند.»
+
+این worker **دیگر هیچ‌چیز در پیام‌گستر نمی‌نویسد**. متد ``save_business_note``
+از گیت‌وی حذف شده و ``outbox._maybe_create_crm_sync`` دیگر ردیفی در
+``crm_activity_sync`` درج نمی‌کند. بنابراین صف جدیداً خالی می‌ماند.
+
+نقش باقی‌ماندهٔ این worker: اگر ردیف‌های قدیمی‌ای (از پیش از این تغییر) در صف
+باقی مانده باشند، آن‌ها را بی‌آنکه به پیام‌گستر دست بزند، با وضعیت ``SYNCED``
+(بدون ``crm_note_id``) تخلیه می‌کند تا صف خالی بماند و Worker بی‌کار ننشیند.
+هیچ فراخوانی شبکه/REST/SOAP به پیام‌گستر صورت نمی‌گیرد.
 """
 
 from __future__ import annotations
@@ -16,12 +22,6 @@ from typing import Any
 import asyncpg
 
 from sales_hub_messaging.config import Settings
-from sales_hub_messaging.crm.payamgostar import (
-    PayamgostarCrmGateway,
-    render_business_note,
-)
-from sales_hub_messaging.domain.ports import CrmError, CrmGateway
-from sales_hub_messaging.tenancy.crm import TenantCrmResolver
 
 logger = logging.getLogger(__name__)
 
@@ -48,29 +48,22 @@ class CrmSyncWorker:
     def __init__(
         self,
         pool: asyncpg.Pool,
-        gateway: PayamgostarCrmGateway | None,
+        gateway: Any | None,
         settings: Settings,
-        resolver: TenantCrmResolver | None = None,
+        resolver: Any | None = None,
     ) -> None:
-        """``gateway`` = استقرار تک‌کاربره (Settings)؛ ``resolver`` = فاز R&D
-        چندمستأجری (سرور پیام‌گستر «خودِ هر مستأجر»؛ برای مستأجرِ system به
-        gateway سراسری fallback می‌کند). هر دو را دادن یعنی مستأجرِ system
-        از gateway سراسری و بقیه از پیکربندی خودشان استفاده می‌کنند.
-        """
+        """``gateway``/``resolver`` فقط برای سازگاری امضای فراخواننده (CLI)
+        نگه داشته شده‌اند — این worker دیگر از آن‌ها استفاده نمی‌کند چون
+        هیچ نوشتنی در پیام‌گستر وجود ندارد."""
         self._pool = pool
         self._gateway = gateway
         self._resolver = resolver
         self._settings = settings
         self._worker_id = f"crm-{id(self):x}"
         self._stopping = asyncio.Event()
-        # ⭐ پرفورمنس: نگاشت یادداشت‌ها به‌جای سریال، با gather موازی اجرا می‌شود.
-        # سمافور، همزمانی را به pool size / تحمل سرور CRM محدود می‌کند تا با
-        # batch_size=50 هم، ناگهان 50 درخواست هم‌زمان به سرور on-prem نزند.
-        self._concurrency = max(1, min(self._settings.worker.batch_size, 8))
-        self._sem = asyncio.Semaphore(self._concurrency)
 
     async def run_forever(self) -> None:
-        logger.info("crm-sync worker started worker=%s", self._worker_id)
+        logger.info("crm-sync worker started worker=%s (READ-ONLY drain)", self._worker_id)
         while not self._stopping.is_set():
             try:
                 rows = await self._claim()
@@ -80,12 +73,10 @@ class CrmSyncWorker:
             if not rows:
                 await asyncio.sleep(self._settings.worker.poll_interval_s)
                 continue
-            # ⭐ پرفورمنس: به‌جای ``for row: await _process(row)`` سریال، کل بچ
-            # را با gather موازی پردازش می‌کنیم. هر _process زیر سمافور است تا
-            # همزمانی به _concurrency (≤8) محدود بماند و pool/سرور CRM اشباع
-            # نشود. با batch=50 و concurrency=8، ~8 یادداشت هم‌زمان → ~8x throughput.
+            # ⭐ no-op drain: هیچ فراخوانی پیام‌گستر نیست. ردیف‌های قدیمی را
+            # موازی (gather) به SYNCED تخلیه می‌کنیم تا صف زود خالی شود.
             await asyncio.gather(
-                *(self._process(row) for row in rows), return_exceptions=True
+                *(self._drain(row) for row in rows), return_exceptions=True
             )
         logger.info("crm-sync worker stopped")
 
@@ -95,10 +86,9 @@ class CrmSyncWorker:
     async def requeue_stuck_syncing(self, lease_s: int) -> int:
         """ردیف‌های SYNCING که Worker آن‌ها در زمان lease پاسخ نداده → PENDING.
 
-        بدون این reaper، اگر Worker وسط _process کرش کند (OOM/redeploy)، ردیف
+        بدون این reaper، اگر Worker وسط _drain کرش کند (OOM/redeploy)، ردیف
         برای همیشه در SYNCING می‌ماند چون ایندکس‌ها فقط status='PENDING'
-        را پوشش می‌دهند. برخلاف send (که UNKNOWN می‌شود)، اینجا یادداشت ممکن
-        است ثبت‌نشده باشد، پس بازگرداندن به PENDING برای retry ایمن است.
+        را پوشش می‌دهند.
         """
         async with self._pool.acquire() as conn:
             result = await conn.execute(
@@ -123,96 +113,40 @@ class CrmSyncWorker:
             )
             return list(rows)
 
-    async def _resolve_gateway(self, row: asyncpg.Record) -> CrmGateway:
-        """گیت‌وی «همان مستأجری که ارسال را انجام داده» — هر مستأجر سرور
-        پیام‌گستر خودش را دارد؛ سابقه در CRM درست همان مستأجر ثبت می‌شود.
-        """
-        if self._resolver is not None:
-            return await self._resolver.get(str(row["tenant_id"]))
-        if self._gateway is None:
-            raise CrmError(
-                "crm_not_configured",
-                "CRM پیکربندی نشده است (نه gateway سراسری و نه resolver چندمستأجری).",
-                transient=False,
-            )
-        return self._gateway
+    async def _drain(self, row: asyncpg.Record) -> None:
+        """تخلیهٔ no-op: ردیف را SYNCED می‌کند بدون هیچ فراخوانی پیام‌گستر.
 
-    async def _process(self, row: asyncpg.Record) -> None:
-        # ⭐ READ-ONLY: اگر write-back غیرفعال است، هیچ یادداشتی در پیام‌گستر
-        # ثبت نمی‌شود. ردیف‌های قدیمیِ صف (پیش از غیرفعال‌شدن) را با no-op
-        # تخلیه می‌کنیم تا صف خالی بماند و Worker بی‌کار ننشیند.
-        if not self._settings.crm.write_back_enabled:
-            logger.info(
-                "crm write-back disabled — drain stale sync row target=%s (no-op)",
-                row["target_id"],
-            )
-            try:
-                async with self._pool.acquire() as conn:
-                    await conn.execute(
-                        "UPDATE crm_activity_sync SET status='SYNCED', "
-                        "crm_note_id=NULL, done_at=now(), last_error=NULL, "
-                        "updated_at=now() WHERE id=$1",
-                        row["id"],
-                    )
-            except Exception:
-                logger.exception(
-                    "crm-sync: no-op drain UPDATE ناموفق target=%s", row["target_id"]
-                )
-            return
-        # ⭐ سمافور: همزمانی فراخوانی CRM را به _concurrency محدود می‌کند تا
-        # gather با batch بزرگ، سرور on-prem / pool را غرق نکند.
-        async with self._sem:
-            try:
-                payload: dict[str, Any] = _loads(row["payload"])
-                subject, content = render_business_note(payload)
-                gateway = await self._resolve_gateway(row)
-                crm_id = await gateway.save_business_note(
-                    identity_id=row["crm_identity_id"],
-                    subject=subject,
-                    content=content,
-                    dedup_marker=payload.get("marker"),
-                )
-            except CrmError as exc:
-                await self._on_error(row, exc)
-                return
-            except Exception as exc:
-                # هر خطای غیرمنتظره نباید worker را بکشد؛ به‌عنوان خطای موقت ثبت
-                # و retry می‌شود تا ردیف در SYNCING گیر نماند.
-                logger.exception("crm-sync unexpected error target=%s", row["target_id"])
-                await self._on_error(
-                    row, CrmError("crm_unexpected", str(exc)[:300], transient=True)
-                )
-                return
-        # مسیر موفقیت: crm_id قبل از UPDATE لاگ می‌شود تا اگر UPDATE شکست خورد،
-        # یادداشت در CRM ثبت‌شده اما ردیف در SYNCING بماند، قابل بازیابی باشد.
-        logger.info("crm synced target=%s crm_id=%s", row["target_id"], crm_id)
+        ⭐ هیچ‌چیز در پیام‌گستر نوشته نمی‌شود — این فقط وضعیت ردیفِ قدیمی در
+        صفِ «داخلی» ما را پایانی می‌کند تا صف خالی بماند.
+        """
         try:
             async with self._pool.acquire() as conn:
                 await conn.execute(
-                    "UPDATE crm_activity_sync SET status='SYNCED', crm_note_id=$2, "
-                    "done_at=now(), last_error=NULL, updated_at=now() WHERE id=$1",
+                    "UPDATE crm_activity_sync SET status='SYNCED', "
+                    "crm_note_id=NULL, done_at=now(), last_error=NULL, "
+                    "updated_at=now() WHERE id=$1",
                     row["id"],
-                    crm_id,
                 )
-        except Exception:
-            logger.exception(
-                "crm-sync: UPDATE SYNCED ناموفق (target=%s, crm_id=%s — در CRM ثبت شده)",
-                row["target_id"], crm_id,
+            logger.info(
+                "crm-sync drain (no-op, READ-ONLY) target=%s — no Payamgostar call",
+                row["target_id"],
             )
+        except Exception as exc:
+            logger.exception(
+                "crm-sync: no-op drain UPDATE ناموفق target=%s", row["target_id"]
+            )
+            await self._on_error(row, exc)
 
-    async def _on_error(self, row: asyncpg.Record, exc: CrmError) -> None:
+    async def _on_error(self, row: asyncpg.Record, exc: Exception) -> None:
+        """در صورت شکست drain، ردیف را با backoff به PENDING برمی‌گرداند."""
         attempt, max_attempts = row["attempt_count"], row["max_attempts"]
         async with self._pool.acquire() as conn:
-            if not exc.transient or attempt >= max_attempts:
-                # خطای قطعی یا اتمام سقف تلاش → بازبینی انسانی (NOT auto)
+            if attempt >= max_attempts:
                 await conn.execute(
                     "UPDATE crm_activity_sync SET status='NEEDS_REVIEW', "
                     "last_error=$2, updated_at=now() WHERE id=$1",
                     row["id"],
-                    f"{exc.code}: {exc}",
-                )
-                logger.error(
-                    "crm sync NEEDS_REVIEW target=%s code=%s", row["target_id"], exc.code
+                    f"drain_failed: {exc}"[:300],
                 )
                 return
             w = self._settings.worker
@@ -224,17 +158,5 @@ class CrmSyncWorker:
                 "claimed_at=NULL, claimed_by=NULL, updated_at=now() WHERE id=$1",
                 row["id"],
                 round(delay, 3),
-                f"{exc.code}: {exc}",
+                f"drain_failed: {exc}"[:300],
             )
-            logger.warning(
-                "crm sync retry target=%s attempt=%s/%s delay=%.1fs code=%s",
-                row["target_id"], attempt, max_attempts, delay, exc.code,
-            )
-
-
-def _loads(value: str | dict) -> dict[str, Any]:
-    import json
-
-    if isinstance(value, dict):
-        return value
-    return json.loads(value)

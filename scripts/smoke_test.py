@@ -187,106 +187,47 @@ def test_security_roundtrip() -> None:
     assert len(h) == 64, "sha256 hex = 64 chars"
 
 
-def test_crm_readonly_default() -> None:
-    """⭐ خواستهٔ کاربر: سینک پیام‌گستر «فقط‌خواندنی» — پیش‌فرض write_back_enabled=False."""
+def test_crm_readonly_structural() -> None:
+    """⭐ خواستهٔ کاربر: «سینک فقط بخواند، هیچ‌جا به پیام‌گستر دست نزند.»
+
+    تضمین ساختاری: CrmSettings فاقد هر فیلد/پرچم نوشتن است و گیت‌وی هیچ متد
+    نوشتن expose نمی‌کند — غیرممکن است چیزی در پیام‌گستر نوشته شود.
+    """
     from sales_hub_messaging.config import CrmSettings, Settings
 
-    # پیش‌فرض خام: write_back_enabled=False (READ-ONLY)
-    assert CrmSettings().write_back_enabled is False, "default must be read-only"
-    assert Settings().crm.write_back_enabled is False, "Settings default must be read-only"
-
-    # env می‌تواند آن را فعال کند
-    os.environ["SHM_CRM__WRITE_BACK_ENABLED"] = "true"
-    try:
-        assert Settings().crm.write_back_enabled is True, "env true should enable"
-    finally:
-        del os.environ["SHM_CRM__WRITE_BACK_ENABLED"]
+    # هیچ فیلد نوشتن در CrmSettings وجود ندارد
+    fields = set(CrmSettings.model_fields.keys())
+    for forbidden in ("write_back_enabled", "note_endpoint", "crm_object_type_code",
+                      "wsdl_url", "api_mode"):
+        assert forbidden not in fields, f"CrmSettings must not expose {forbidden}"
+    assert {"base_url", "username", "password", "verify_ssl", "person_type_key"} <= fields
+    # مقدار سراسری هم همین‌طور
+    assert not hasattr(Settings().crm, "write_back_enabled")
 
 
-def test_save_business_note_readonly_noop() -> None:
-    """وقتی write_back_enabled=False، save_business_note بدون فراخوانی شبکه None می‌دهد."""
-    import asyncio
-
+def test_crm_gateway_has_no_write_methods() -> None:
+    """⭐ گیت‌وی پیام‌گستر و REST client نباید هیچ متد نوشتن داشته باشند."""
     from sales_hub_messaging.config import CrmSettings
     from sales_hub_messaging.crm.payamgostar import PayamgostarCrmGateway
+    from sales_hub_messaging.crm.payamgostar_rest import PayamgostarRestClient
 
     gw = PayamgostarCrmGateway(
         CrmSettings(base_url="https://crm.example.ir", username="u", password="p")
     )
-    # write_back_enabled پیش‌فرض False → باید None برگرداند بی‌آنکه به شبکه برسد.
-    # اگر به شبکه برسد، چون base_url خیالی است، timeout/خطا می‌دهد و تست fail.
-    result = asyncio.run(
-        gw.save_business_note(
-            identity_id="id-1", subject="s", content="c", dedup_marker="m"
+    # متدهای نوشتن حذف‌شده — نباید وجود داشته باشند
+    for forbidden in ("save_business_note", "_save_soap", "render_business_note"):
+        assert not hasattr(gw, forbidden), f"gateway must NOT expose {forbidden}"
+    # قرارداد CrmGateway هم فقط‌خواندنی است
+    from sales_hub_messaging.domain.ports import CrmGateway
+    assert not hasattr(CrmGateway, "save_business_note")
+    # REST client هم نباید متد نوشتن داشته باشد
+    for forbidden in ("create_note", "find_notes_for_identity"):
+        assert not hasattr(PayamgostarRestClient, forbidden), (
+            f"REST client must NOT expose {forbidden}"
         )
-    )
-    assert result is None, f"read-only must return None, got {result}"
-
-
-def test_soap_worth_trying() -> None:
-    """رفع باگ دوبل‌نویسی: فقط endpoint_not_found سزاوار fallback است، نه transient."""
-    from sales_hub_messaging.crm.payamgostar import _soap_worth_trying
-    from sales_hub_messaging.domain.ports import CrmError
-
-    # 404 endpoint — fallback منطقی است
-    assert _soap_worth_trying(
-        CrmError("crm_note_endpoint_not_found", "x", transient=False)
-    ) is True
-    assert _soap_worth_trying(
-        CrmError("crm_endpoint_not_found", "x", transient=False)
-    ) is True
-
-    # ⚠️ خطای موقت (timeout/5xx) نباید fallback کند — یادداشت ممکن است ثبت شده باشد
-    assert _soap_worth_trying(
-        CrmError("crm_timeout", "x", transient=True)
-    ) is False, "transient must NOT fallback (double-write risk)"
-    assert _soap_worth_trying(
-        CrmError("crm_server_error", "x", transient=True)
-    ) is False, "5xx must NOT fallback (double-write risk)"
-
-    # خطای قطعی غیر-endpoint هم fallback نمی‌کند
-    assert _soap_worth_trying(
-        CrmError("crm_invalid_credentials", "x", transient=False)
-    ) is False
-    assert _soap_worth_trying(
-        CrmError("crm_note_body_rejected", "x", transient=False)
-    ) is False
-
-
-def test_soap_crm_id_parsing() -> None:
-    """رفع باگ: شیءِ zeep بدون CrmId نباید repr طولانی به‌عنوان crm_id ذخیره شود."""
-    from sales_hub_messaging.crm.payamgostar import _soap_worth_trying  # noqa: F401
-
-    # شبیه‌سازی شیءِ zeep که CrmId ندارد
-    class _ZeepResult:
-        # عمداً بدون CrmId
-        SomeOtherField = "value"
-
-    result_obj = _ZeepResult()
-    crm_id = getattr(result_obj, "CrmId", None)
-    if crm_id is None and isinstance(result_obj, (str, int)):
-        crm_id = result_obj
-    final = str(crm_id) if crm_id else None
-    assert final is None, f"zeep object without CrmId must yield None, got {final!r}"
-
-    # شیءِ zeep با CrmId معتبر
-    class _ZeepWithId:
-        CrmId = "abc-123"
-
-    result2 = _ZeepWithId()
-    cid = getattr(result2, "CrmId", None)
-    if cid is None and isinstance(result2, (str, int)):
-        cid = result2
-    final2 = str(cid) if cid else None
-    assert final2 == "abc-123", f"valid CrmId must be preserved, got {final2!r}"
-
-    # نتیجهٔ primitive (str مستقیم)
-    s = "guid-456"
-    cid3 = getattr(s, "CrmId", None)
-    if cid3 is None and isinstance(s, (str, int)):
-        cid3 = s
-    final3 = str(cid3) if cid3 else None
-    assert final3 == "guid-456", f"primitive string must be preserved, got {final3!r}"
+    # متدهای خواندن باقی‌مانده
+    assert hasattr(gw, "find_persons") and hasattr(gw, "get_person")
+    assert hasattr(gw, "verify_connection")
 
 
 def test_ssrf_guard() -> None:
@@ -398,40 +339,6 @@ def test_telegram_bot_result_non_dict_guard() -> None:
     assert res.external_message_id is None
 
 
-def test_soap_error_classify() -> None:
-    """⭐ رفع باگ: XML/Parse errors و TransportError 4xx باید permanent باشند."""
-    from sales_hub_messaging.crm.payamgostar import _to_crm_error
-    from sales_hub_messaging.domain.ports import CrmError
-
-    # XMLSyntaxError → permanent (was transient → wasted max_attempts retries)
-    class _XMLSyntaxError(Exception):
-        pass
-
-    err = _to_crm_error(_XMLSyntaxError("malformed xml"))
-    assert err.transient is False, f"XML parse error must be permanent, got {err.transient}"
-
-    # zeep TransportError with 404 status → permanent
-    class _TransportError(Exception):
-        status_code = 404
-
-    err = _to_crm_error(_TransportError("not found"))
-    assert err.transient is False, "TransportError 404 must be permanent"
-
-    # zeep TransportError with 503 status → transient
-    class _TransportError503(Exception):
-        status_code = 503
-
-    err = _to_crm_error(_TransportError503("server down"))
-    assert err.transient is True, "TransportError 5xx must be transient"
-
-    # zeep TimeoutError → transient
-    class _Timeout(Exception):
-        pass
-
-    err = _to_crm_error(_Timeout("timed out"))
-    assert err.transient is True, "timeout must be transient"
-
-
 def test_eitaa_truthy_ok() -> None:
     """⭐ رفع باگ: ``ok is not True`` بیش‌ازحد سخت‌گیر بود؛ حالا truthy."""
     from sales_hub_messaging.adapters.eitaa import EitaaAdapter
@@ -526,25 +433,6 @@ def test_rate_limiter_factory_inprocess() -> None:
         assert isinstance(lim2, InProcessTokenBucket), "redis unreachable → fallback"
 
     _aio.run(_run())
-
-
-def test_rest_note_dedup_marker() -> None:
-    """⭐ _rest_note_has_marker: تشخیص marker در Subject/Content یادداشت موجود."""
-    from sales_hub_messaging.crm.payamgostar import _rest_note_has_marker
-
-    marker = "STI-abc123"
-    # یادداشت با marker در Subject
-    notes = [{"Subject": "[SHM] ارسال ... [shm:STI-abc123]", "Content": "x"}]
-    assert _rest_note_has_marker(notes, marker) is True
-    # marker در Content
-    notes2 = [{"Subject": "x", "Content": "result ok [shm:STI-abc123] done"}]
-    assert _rest_note_has_marker(notes2, marker) is True
-    # بدون marker
-    notes3 = [{"Subject": "other", "Content": "no match"}]
-    assert _rest_note_has_marker(notes3, marker) is False
-    # لیست خالی / marker خالی
-    assert _rest_note_has_marker([], marker) is False
-    assert _rest_note_has_marker(notes, "") is False
 
 
 def test_renew_lease_sql_shape() -> None:
@@ -908,15 +796,20 @@ def test_perf_batch_size_and_pool_config() -> None:
     assert s.database.max_inactive_conn_lifetime > 0, "must reclaim idle conns"
 
 
-def test_crm_sync_gather_concurrency() -> None:
-    """⭐ پرفورمنس: CrmSyncWorker باید gather + semaphore داشته باشد (نه حلقهٔ سریال)."""
+def test_crm_sync_worker_readonly_drain() -> None:
+    """⭐ فقط‌خواندنی: CrmSyncWorker باید no-op drain باشد — gather دارد ولی
+    هیچ فراخوانی پیام‌گستر (save_business_note/_resolve_gateway) نمی‌کند."""
     import inspect
     from sales_hub_messaging.crm_sync.worker import CrmSyncWorker
 
     src = inspect.getsource(CrmSyncWorker.run_forever)
-    assert "asyncio.gather" in src, "run_forever must use gather for parallel note writes"
-    proc_src = inspect.getsource(CrmSyncWorker._process)
-    assert "self._sem" in proc_src, "_process must be bounded by a concurrency semaphore"
+    assert "asyncio.gather" in src, "run_forever must use gather for parallel drain"
+    assert hasattr(CrmSyncWorker, "_drain"), "must have a _drain method (no-op)"
+    # هیچ نوشتنی به پیام‌گستر — این متدها/ارجاعات حذف‌شده‌اند
+    full = inspect.getsource(CrmSyncWorker)
+    assert "save_business_note" not in full, "worker must NOT call save_business_note"
+    assert "_resolve_gateway" not in full, "worker must NOT resolve a write gateway"
+    assert "render_business_note" not in full, "worker must NOT render notes"
 
 
 def test_httpx_pool_tuned() -> None:
@@ -953,10 +846,9 @@ if __name__ == "__main__":
     test("build_app (FastAPI routes)", test_build_app)
     test("build_adapters (empty without tokens)", test_build_adapters_empty)
     test("security encrypt/decrypt/lookup_hash", test_security_roundtrip)
-    test("CRM read-only default (write_back_enabled=False)", test_crm_readonly_default)
-    test("save_business_note no-op when read-only", test_save_business_note_readonly_noop)
-    test("_soap_worth_trying (no fallback on transient)", test_soap_worth_trying)
-    test("SOAP crm_id parsing (no zeep repr leak)", test_soap_crm_id_parsing)
+    # ---- round-8: Payamgostar READ-ONLY (no writes anywhere) ----
+    test("CRM read-only structural (no write fields)", test_crm_readonly_structural)
+    test("CRM gateway has no write methods", test_crm_gateway_has_no_write_methods)
     # ---- new audit-pass tests ----
     test("SSRF guard (reject private/loopback, allow dev)", test_ssrf_guard)
     test("storage_key path traversal guard", test_storage_path_traversal)
@@ -964,7 +856,6 @@ if __name__ == "__main__":
     test("safir _looks_like_html fixed (no false positive)", test_safir_looks_like_html_fixed)
     test("bale _result non-dict guard", test_bale_result_non_dict_guard)
     test("telegram_bot _result non-dict guard", test_telegram_bot_result_non_dict_guard)
-    test("SOAP error classify (XML/4xx permanent)", test_soap_error_classify)
     test("eitaa truthy ok check", test_eitaa_truthy_ok)
     test("telegram_user proxy validation", test_tg_user_proxy_validation)
     test("rubika non-dict guard", test_rubika_non_dict_guard)
@@ -973,7 +864,6 @@ if __name__ == "__main__":
     test("renew_lease ownership guard (SQL shape)", test_renew_lease_sql_shape)
     # ---- round-3: dedup + distributed rate limit + observability ----
     test("rate limiter factory (in-process + redis fallback)", test_rate_limiter_factory_inprocess)
-    test("REST note dedup marker detection", test_rest_note_dedup_marker)
     test("metrics endpoint + prometheus exposition", test_metrics_endpoint_and_counters)
     # ---- round-4: triple-billing fix (webhook update_id dedup) ----
     test("inbound update_id extraction (root + fallback)", test_inbound_update_id_extraction)
@@ -993,7 +883,7 @@ if __name__ == "__main__":
     test("telegram_user proxy preserves credentials", test_telegram_user_proxy_with_credentials)
     # ---- round-7: performance/throughput fixes (8 perf-agents) ----
     test("perf: batch_size=50 + pool config", test_perf_batch_size_and_pool_config)
-    test("perf: crm-sync gather + semaphore", test_crm_sync_gather_concurrency)
+    test("read-only: crm-sync worker no-op drain (no Payamgostar)", test_crm_sync_worker_readonly_drain)
     test("perf: httpx limits + http2", test_httpx_pool_tuned)
     test("perf: bulk contact upsert (unnest)", test_bulk_upsert_contacts)
     print("\n=== ALL TESTS PASSED ===")

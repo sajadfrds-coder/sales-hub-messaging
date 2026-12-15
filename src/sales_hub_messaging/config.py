@@ -130,52 +130,31 @@ class WorkerSettings(BaseModel):
 
 
 class CrmSettings(BaseModel):
-    """اتصال به پیام‌گستر — دو مسیر:
+    """اتصال فقط‌خواندنی به پیام‌گستر (REST):
 
-    1) REST (پیشنهادی — ساده و رسمی):
-         base_url: ریشهٔ سرور پیام‌گستر شما؛ مثال:
-             https://crm.mycompany.ir
-             https://mycompany.payamgostar.com
-         احراز هویت: POST /api/v1/auth (یا /api/v2/auth/login) با همان
-         username/password ورود به CRM → access_token (Bearer).
-    2) SOAP (legacy):
-         wsdl_url: مثال https://crm.mycompany.ir/Services/API/IBusinessNote.svc
-
-    api_mode:
-      * ``auto``  → اول REST؛ اگر نشد و wsdl_url هست، SOAP امتحان می‌شود؛
-      * ``rest``  → فقط REST؛
-      * ``soap``  → فقط SOAP (رفع الزام REST در نسخه‌های قدیمی).
+    base_url: ریشهٔ سرور پیام‌گستر شما؛ مثال:
+        https://crm.mycompany.ir یا https://mycompany.payamgostar.com
+    احراز هویت: POST /api/v1/auth (یا /api/v2/auth/login) با همان
+    username/password ورود به CRM → access_token (Bearer).
 
     verify_ssl: سرورهای on-premise پیام‌گستر گاهی گواهی self-signed دارند؛
     در آن حالت false کنید (بهتر: گواهی را در سیستم نصب کنید).
 
-    note_endpoint: مسیر REST ثبت یادداشت؛ پیش‌فرض تشخیص خودکار از میان
-    مسیرهای متداول (crmobject/note/create و businessnote/create) است؛ اگر سرور
-    شما مسیر دیگری دارد اینجا تنظیم کنید.
-
     person_type_key: مقدار TypeKey سرویس person/find (پیش‌فرض «person»).
 
-    write_back_enabled: ⭐ خواستهٔ کاربر: «سینک با پیام‌گستر فقط خواندنی باشد».
-      * False (پیش‌فرض) → فقط «خواندن» از پیام‌گستر (اشخاص/مخاطبین → crm_contacts).
-        هیچ یادداشت BusinessNote در پیام‌گستر ثبت نمی‌شود؛ صف crm_activity_sync
-        خالی می‌ماند و CrmSyncWorker در حالت no-op می‌نشیند. ارسال‌ها به‌طور
-        عادی نهایی می‌شوند؛ فقط «ثبت سابقهٔ ارسال در CRM» لغو می‌شود.
-      * True → رفتار کامل (legacy): پس از هر ارسال، نتیجه در پروندهٔ هویتِ
-        مشتری در پیام‌گستر ثبت می‌شود (از طریق CrmSyncWorker + صف).
+    ⭐ فقط‌خواندنی (خواستهٔ کاربر: «سینک فقط بخواند، هیچ‌جا به پیام‌گستر دست
+    نزند»): این پیکربندی دیگر هیچ فیلد نوشتنی (write_back_enabled،
+    note_endpoint، crm_object_type_code، wsdl_url، api_mode) ندارد — ثبت
+    یادداشت/BusinessNote و SOAP به‌طور کامل حذف شده‌اند. فقط خواندن اشخاص
+    (find_persons/get_person) و تأیید اتصال (verify) با REST باقی مانده است.
     """
 
     base_url: str = ""
-    wsdl_url: str = ""
     username: str = ""
     password: str = ""
-    api_mode: str = "auto"  # auto | rest | soap
     verify_ssl: bool = True
-    crm_object_type_code: str = ""
-    note_endpoint: str = ""
     person_type_key: str = "person"
     timeout_s: float = 30.0
-    # ⭐ READ-ONLY پیش‌فرض: هیچ یادداشتی در پیام‌گستر ثبت نمی‌شود.
-    write_back_enabled: bool = False
 
 
 class SmsIrSettings(_StartLinkMixin):

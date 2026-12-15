@@ -145,21 +145,32 @@ class CrmError(Exception):
 
 
 class CrmGateway(ABC):
-    """قرارداد درج سابقه در CRM (سرویس BusinessNote پیام‌گستر)."""
+    """قرارداد **فقط‌خواندنی** CRM (پیام‌گستر).
+
+    ⭐ خواستهٔ کاربر: «سینک فقط بخواند، هیچ‌جا به پیام‌گستر دست نزند.» این
+    قرارداد هیچ متد نوشتن (``save_business_note``/ثبت یادداشت) declare نمی‌کند
+    — ساختاری غیرممکن است که چیزی در پیام‌گستر نوشته شود. فقط خواندن اشخاص
+    (مبنای سینک مخاطبین) و تأیید اتصال.
+    """
 
     @abstractmethod
-    async def save_business_note(
+    async def find_persons(
         self,
         *,
-        identity_id: str,
-        subject: str,
-        content: str,
-        crm_object_type_code: str | None = None,
-        dedup_marker: str | None = None,
-    ) -> str | None:
-        """ثبت یادداشت و بازگرداندن CrmId (در صورت ارائه).
+        page_number: int = 1,
+        page_size: int = 50,
+        queries: list[dict[str, Any]] | None = None,
+    ) -> Any:
+        """صفحهٔ اشخاص — مبنای سینک مخاطبین (فقط خواندن)."""
 
-        ``dedup_marker``: نشانهٔ یکتا (ref_code) که در Subject قرار می‌گیرد؛
-        اگر پیاده‌سازی امکان «بررسی پیش از ثبت» داشته باشد، از ثبت تکراری
-        جلوگیری می‌کند (برای retry امنِ SOAP).
-        """
+    @abstractmethod
+    async def get_person(self, person_id: str) -> dict[str, Any]:
+        """جزئیات کامل یک شخص (PhoneContacts و…) — فقط خواندن."""
+
+    @abstractmethod
+    async def verify_connection(self) -> tuple[bool, str]:
+        """تأیید اتصال فقط‌خواندنی: auth + ping + شمارش اشخاص."""
+
+    @abstractmethod
+    async def close(self) -> None:
+        """بستن منابع شبکه."""

@@ -519,25 +519,22 @@ async def finalize_item(
     external_message_id: str | None,
     error_class: str | None,
     error_code: str | None,
-    write_back_enabled: bool = True,
 ) -> None:
-    """نهایی‌سازی آیتم (ACCEPTED/FAILED/UNKNOWN) و در صورت بسته‌شدن مقصد،
-    ساخت ردیف «همگام‌سازی CRM» — دقیقاً یک‌بار برای هر مقصد (UNIQUE target_id).
+    """نهایی‌سازی آیتم (ACCEPTED/FAILED/UNKNOWN) و به‌روزرسانی وضعیت مقصد/درخواست.
 
-    ``write_back_enabled``: وقتی False باشد (پیش‌فرض پروژه: READ-ONLY از
-    پیام‌گستر)، وضعیت مقصد/درخواست همچنان به‌روز می‌شود ولی ردیفی در
-    ``crm_activity_sync`` درج نمی‌شود — یعنی هیچ یادداشتی در پیام‌گستر ثبت
-    نمی‌شود. صف CRM خالی می‌ماند و CrmSyncWorker در حالت no-op می‌نشیند.
+    ⭐ فقط‌خواندنی (خواستهٔ کاربر): هیچ ردیفی در ``crm_activity_sync`` درج نمی‌شود
+    و هیچ‌چیز در پیام‌گستر نوشته نمی‌شود — ``_maybe_create_crm_sync`` فقط وضعیت
+    target/request را به‌روز می‌کند.
 
     ⭐ مالکیت و سلسله‌مراتب تصمیم: به‌روزرسانی فقط وقتی ردیف هنوز ``SENDING``
     باشد یا reaper آن را به ``UNKNOWN`` (worker_lost) برده باشد اعمال می‌شود.
     بدین‌ترتیب:
       * worker کند ولی موفق → ``UNKNOWN→ACCEPTED`` بازنویسی می‌شود (حقیقت worker
-        برنده است) و ردیف CRM sync با نتیجهٔ صحیح ساخته/به‌روز می‌شود؛
+        برنده است) و وضعیت target/request به‌روز می‌شود؛
       * ``CANCELLED`` (لغو رضایت) هرگز بازنویسی نمی‌شود (تطابق compliance)؛
       * تصمیم قطعی قبلی (``ACCEPTED``/``FAILED``) هم بازنویسی نمی‌شود.
     اگر ردیف در وضعیت غیرقابل‌بازنویسی باشد، ``target_id`` برابر None می‌شود و
-    ساخت ردیف CRM sync رد می‌گردد.
+    به‌روزرسانی مقصد/درخواست رد می‌گردد.
     """
     async with pool.acquire() as conn, conn.transaction():
         # RETURNING target_id ذخیره می‌کند یک SELECT جداگانه (M7).
@@ -562,38 +559,23 @@ async def finalize_item(
             error_code,
         )
         if target_id is not None:
-            await _maybe_create_crm_sync(
-                conn, target_id, write_back_enabled=write_back_enabled
-            )
+            await _maybe_create_crm_sync(conn, target_id)
 
 
 async def _maybe_create_crm_sync(
     conn: asyncpg.Connection,
     target_id: str,
-    *,
-    write_back_enabled: bool = True,
-    terminal: bool = True,
 ) -> None:
-    """اگر همهٔ فایل‌های مقصد به وضعیت پایانی رسیده باشند، صف CRM ساخته می‌شود.
+    """به‌روزرسانی وضعیت مقصد/درخواست وقتی همهٔ فایل‌های مقصد پایانی شده‌اند.
 
-    ⚠️ قاعدهٔ طلایی (FR-036): این ردیف «نتیجهٔ ارسال» را ثبت می‌کند؛ اگر ثبت
-    در پیام‌گستر خطا بدهد، فقط همین صف retry می‌شود و پیام مجدداً ارسال نمی‌شود.
+    ⭐ فقط‌خواندنی (خواستهٔ کاربر): این تابع **دیگر ردیفی در
+    ``crm_activity_sync`` درج نمی‌کند** — هیچ یادداشتی در پیام‌گستر ثبت نمی‌شود.
+    صف CRM خالی می‌ماند. تنها کاری می‌کند، به‌روزرسانی وضعیت target/request
+    به COMPLETED/FAILED است (در DB خودمان) تا درخواست به وضعیت پایانی برسد.
 
-    ⭐ READ-ONLY: وقتی ``write_back_enabled=False`` است، بخش «درج در
-    crm_activity_sync» کاملاً حذف می‌شود (ولی به‌روزرسانی وضعیت مقصد/درخواست
-    همچنان انجام می‌شود تا درخواست به وضعیت پایانی COMPLETED/FAILED برسد).
-
-    ⭐ ``terminal``: نتیجهٔ قطعی worker (ACCEPTED/FAILED/UNKNOWN از سمت API)
-    qualifies برای ثبت سابقه در CRM است؛ ولی UNKNOWN ناشی از «worker_lost»
-    (reaper) qualified نیست چون معنایش «نمی‌دانیم worker اصلاً تلاش کرد یا نه»
-    است و نوشتن آن در پیام‌گستر گمراه‌کننده است. در آن حالت فقط وضعیت
-    target/request به‌روز می‌شود و صف CRM ساخته نمی‌شود تا worker کند در نهایت
-    با نتیجهٔ واقعی (via finalize) ردیف را بسازد.
-
-    ⭐ ON CONFLICT DO UPDATE: اگر ردیفی از قبل موجود باشد (مثلاً reaper قدیمی
-    ساخته یا finalize دوبار شده)، payload/identity به‌روز می‌شود و status به
-    ``PENDING`` بازمی‌گردد تا CrmSyncWorker با جدیدترین نتیجه sync کند — رفع
-    باگ stale UNKNOWN که با ``DO NOTHING`` برای همیشه می‌ماند.
+    ⭐ مالکیت و سلسله‌مراتب تصمیم (در finalize_item اعمال می‌شود): به‌روزرسانی
+    فقط وقتی ردیف هنوز ``SENDING`` باشد یا reaper آن را به ``UNKNOWN``
+    (worker_lost) برده باشد اعمال می‌شود.
     """
     # ⭐ رفع باگ race: دو آیتم هم‌مقصد که هم‌زمان finalize می‌شوند، هرکدام در
     # تراکنش خودش has_open را چک می‌کند؛ زیر Read Committed، تراکنشِ A هنوز
@@ -626,11 +608,6 @@ async def _maybe_create_crm_sync(
         """,
         target_id,
     )
-    # ⭐ هویتِ «همان مشتریِ مقصد» ملاک ثبت سابقه است — نه هویت درخواست.
-    # در کمپین‌ها request.crm_identity_id فقط صاحب/سازندهٔ کمپین است؛ اگر همان
-    # مقدار قدیمی روی همهٔ مقاصد اعمال می‌شد، سابقهٔ همهٔ مشتریان کمپین به
-    # پروندهٔ یک نفر می‌رفت. fallback فقط وقتی است که مخاطب هویتی ندارد.
-    crm_identity_id = (info["contact_identity"] or info["request_identity"] or "").strip()
     items = await conn.fetch(
         """
         SELECT file_name, ref_code, status, external_message_id, size_bytes
@@ -671,80 +648,22 @@ async def _maybe_create_crm_sync(
         request_status,
     )
 
-    payload = {
-        "event": "send_target_result",
-        "generated_at": datetime.now(UTC).isoformat(),
-        "tenant_id": str(info["tenant_id"]),
-        "crm_identity_id": crm_identity_id,
-        "crm_opportunity_id": info["crm_opportunity_id"],
-        "platform": info["platform"],
-        "message_text": info["message_text"],
-        "created_by": info["created_by"],
-        "request_idempotency_key": info["idempotency_key"],
-        "result": target_status,
-        "files": [
-            {
-                "name": i["file_name"],
-                "ref_code": i["ref_code"],
-                "status": i["status"],
-                "external_message_id": i["external_message_id"],
-                "size_bytes": i["size_bytes"],
-            }
-            for i in items
-        ],
-    }
-    # ⚠️ target_id از fetchval به‌صورت uuid.UUID می‌آید (asyncpg)؛ str() لازم است
-    # — باگ تاریخی: اسلایس مستقیم UUID با TypeError کل تراکنش finalize را
-    # برمی‌گرداند و آیتم در SENDING می‌ماند (reaper آن را UNKNOWN می‌کند).
-    if not write_back_enabled or not terminal:
-        # ⭐ READ-ONLY (write_back_enabled=False) یا نتیجهٔ غیرقطعی (terminal=False،
-        # یعنی UNKNOWN ناشی از worker_lost): هیچ یادداشتی در پیام‌گستر ثبت
-        # نمی‌شود؛ صف CRM خالی می‌ماند. وضعیت مقصد/درخواست بالا به‌روز شده و کافی
-        # است. در حالت worker_lost، worker کند در نهایت با finalize واقعی ردیف
-        # CRM sync را می‌سازد.
-        logger.info(
-            "crm sync row skipped — write_back=%s terminal=%s target=%s",
-            write_back_enabled, terminal, target_id,
-        )
-        return
-    marker = f"SH:{str(target_id)[:8]}"
-    await conn.execute(
-        """
-        INSERT INTO crm_activity_sync
-            (target_id, idempotency_key, crm_identity_id, payload, tenant_id)
-        VALUES ($1, $2, $3, $4::jsonb, $5)
-        ON CONFLICT (target_id) DO UPDATE SET
-            idempotency_key = EXCLUDED.idempotency_key,
-            crm_identity_id = EXCLUDED.crm_identity_id,
-            payload = EXCLUDED.payload,
-            status = 'PENDING',
-            updated_at = now()
-        """,
-        target_id,
-        f"target:{target_id}",
-        crm_identity_id,
-        json.dumps({"marker": marker, **payload}, ensure_ascii=False),
-        info["tenant_id"],
-    )
-
 
 # ------------------------------------------------------------------------------ reaper
 
 
 async def requeue_stuck_items(
-    pool: asyncpg.Pool, lease_s: int, *, write_back_enabled: bool = True,
-    batch_limit: int = 200,
+    pool: asyncpg.Pool, lease_s: int, *, batch_limit: int = 200,
 ) -> int:
     """آیتم‌های SENDING که Worker آن‌ها در زمان lease پاسخ نداده → UNKNOWN.
 
     چون نمی‌دانیم درخواست به API رسیده یا نه، محافظه‌کارانه UNKNOWN
     ثبت می‌شود (نه PENDING) تا ارسال مجدد خودکار رخ ندهد (FR-032).
 
-    ⭐ ردیف CRM sync برای UNKNOWN ساخته نمی‌شود (``terminal=False``): نتیجهٔ
-    «worker_lost» قطعی نیست و نوشتن آن در پیام‌گستر گمراه‌کننده است. اگر worker
-    کند در نهایت نتیجهٔ واقعی را گزارش دهد، finalize ردیف UNKNOWN را به
-    نتیجهٔ قطعی بازنویسی و سپس ردیف CRM sync را (با payload صحیح) می‌سازد.
-    وضعیت target/request همچنان به‌روز می‌شود تا UI وضعیت UNKNOWN را نشان دهد.
+    ⭐ فقط‌خواندنی: هیچ ردیفی در ``crm_activity_sync`` ساخته نمی‌شود؛
+    ``_maybe_create_crm_sync`` فقط وضعیت target/request را به‌روز می‌کند.
+    اگر worker کند در نهایت نتیجهٔ واقعی را گزارش دهد، finalize ردیف UNKNOWN
+    را به نتیجهٔ قطعی بازنویسی و وضعیت را نهایی می‌کند.
 
     ⭐ ``batch_limit``: هر sweep تنها این تعداد ردیف را در یک تراکنش می‌بندد تا
     در انبوهی از ردیف‌های گیر‌کرده (مثلاً بعد از قطعی طولانی worker) یک تراکنش
@@ -770,21 +689,18 @@ async def requeue_stuck_items(
             int(batch_limit),
         )
         for row in stuck:
-            await _maybe_create_crm_sync(
-                conn, row["target_id"],
-                write_back_enabled=write_back_enabled,
-                terminal=False,
-            )
+            await _maybe_create_crm_sync(conn, row["target_id"])
         return len(stuck)
 
 
 async def cancel_items_for_revoked_contacts(
-    pool: asyncpg.Pool, *, write_back_enabled: bool = True, batch_limit: int = 500
+    pool: asyncpg.Pool, *, batch_limit: int = 500
 ) -> int:
     """سپردن آیتم‌های PENDING مشتریانی که رضایتشان لغو شده → CANCELLED.
 
     پس از CANCELLED، اگر مقصد دیگر آیتمِ باز نداشته باشد، وضعیت target/request
-    و صف CRM sync به‌روز می‌شود تا درخواست به وضعیت پایانی برسد.
+    به‌روز می‌شود تا درخواست به وضعیت پایانی برسد. ⭐ فقط‌خواندنی: هیچ ردیفی
+    در ``crm_activity_sync`` ساخته نمی‌شود.
     """
     async with pool.acquire() as conn, conn.transaction():
         # ⭐ رفع باگ: نسخهٔ قبلی UPDATE بدون LIMIT بود — لغو رضایت یک مخاطب با
@@ -818,9 +734,7 @@ async def cancel_items_for_revoked_contacts(
             tid = str(row["target_id"])
             if tid not in seen:
                 seen.add(tid)
-                await _maybe_create_crm_sync(
-                    conn, tid, write_back_enabled=write_back_enabled
-                )
+                await _maybe_create_crm_sync(conn, tid)
         return len(affected)
 
 

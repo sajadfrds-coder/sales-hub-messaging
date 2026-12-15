@@ -79,28 +79,20 @@ async def _cmd_crm_sync_worker(args: argparse.Namespace) -> None:
     pool = await db_mod.create_pool(settings.database)
     gateway = (
         PayamgostarCrmGateway(settings.crm)
-        if (settings.crm.base_url or settings.crm.wsdl_url)
+        if settings.crm.base_url
         else None
     )
     resolver = TenantCrmResolver(pool, settings) if args.multi_tenant else None
     if gateway is None and resolver is None:
         print(
-            "CRM پیکربندی نشده است (SHM_CRM__BASE_URL برای REST یا SHM_CRM__WSDL_URL "
-            "برای SOAP خالی است و --multi-tenant هم فعال نیست).",
+            "CRM پیکربندی نشده است (SHM_CRM__BASE_URL برای REST خالی است و "
+            "--multi-tenant هم فعال نیست).",
             file=sys.stderr,
         )
         sys.exit(2)
-    if not settings.crm.write_back_enabled:
-        # ⭐ READ-ONLY: صف crm_activity_sync خالی می‌ماند چون outbox هیچ ردیفی
-        # درج نمی‌کند. Worker بی‌خطر بالا می‌آید و در صورت وجود ردیف‌های قدیمی
-        # (پیش از غیرفعال‌شدن write-back) آن‌ها را با no-op تخلیه می‌کند.
-        print(
-            "⚠️  write_back_enabled=False → سینک پیام‌گستر «فقط‌خواندنی» است؛ "
-            "هیچ یادداشتی در پیام‌گستر ثبت نمی‌شود. crm-sync-worker در حالت "
-            "no-op می‌نشیند و صرفاً ردیف‌های قدیمیِ صف را (در صورت وجود) تخلیه "
-            "می‌کند. برای فعال‌سازی ثبت سابقه: SHM_CRM__WRITE_BACK_ENABLED=true",
-            file=sys.stderr,
-        )
+    # ⭐ فقط‌خواندنی: سینک پیام‌گستر فقط می‌خواند. هیچ یادداشتی در پیام‌گستر ثبت
+    # نمی‌شود؛ صف crm_activity_sync خالی می‌ماند و این worker صرفاً ردیف‌های
+    # قدیمیِ صف را (در صورت وجود) با no-op تخلیه می‌کند — بدون فراخوانی پیام‌گستر.
     worker = CrmSyncWorker(pool, gateway, settings, resolver=resolver)
     try:
         await worker.run_forever()
@@ -123,7 +115,6 @@ async def _cmd_reaper(_args: argparse.Namespace) -> None:
                 result = await sweep(
                     pool,
                     settings.worker.sending_lease_s,
-                    write_back_enabled=settings.crm.write_back_enabled,
                 )
                 stuck_crm = await sweep_crm_sync(pool, settings.worker.sending_lease_s)
                 if stuck_crm:

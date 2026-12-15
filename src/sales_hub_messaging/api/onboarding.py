@@ -197,7 +197,7 @@ def build_onboarding_router(
 
     @router.put(
         "/me/crm-config",
-        summary="ثبت/به‌روزرسانی سرور پیام‌گستر خودم + verify واقعی (REST-first؛ SOAP پشتیبان)",
+        summary="ثبت/به‌روزرسانی سرور پیام‌گستر خودم + verify واقعی (فقط‌خواندنی REST)",
     )
     async def upsert_crm(
         body: dict[str, Any], tenant: Tenant = Depends(require_tenant)
@@ -206,19 +206,20 @@ def build_onboarding_router(
         wsdl_url = str(body.get("wsdl_url") or "").strip()
         username = str(body.get("username") or "").strip()
         password = str(body.get("password") or "")
-        api_mode = str(body.get("api_mode") or "auto").strip() or "auto"
-        if not (base_url or wsdl_url):
+        api_mode = str(body.get("api_mode") or "rest").strip() or "rest"
+        # ⭐ فقط‌خواندنی: SOAP حذف شده؛ base_url (REST) الزامی است. wsdl_url و
+        # api_mode برای سازگاری کلاینت‌های قدیمی پذیرفته و در DB ذخیره می‌شوند
+        # ولی گیت‌وی دیگر از آن‌ها استفاده نمی‌کند.
+        if not base_url:
             raise HTTPException(
                 422,
-                "base_url (REST — پیشنهادی، مثال https://crm.mycompany.ir) یا "
-                "wsdl_url (SOAP — legacy) الزامی است.",
+                "base_url (REST — مثال https://crm.mycompany.ir) الزامی است؛ "
+                "سینک پیام‌گستر فقط‌خواندنی است و SOAP دیگر پشتیبانی نمی‌شود.",
             )
         if not (username and password):
             raise HTTPException(
                 422, "username و password الزامی‌اند (همان حساب ورود به CRM)"
             )
-        if api_mode not in ("auto", "rest", "soap"):
-            raise HTTPException(422, "api_mode باید auto | rest | soap باشد")
         # ⭐ SSRF guard: مستأجر نمی‌تواند CRM را به سمت نقاط داخلی هدایت کند.
         for _f, _v in (("base_url", base_url), ("wsdl_url", wsdl_url)):
             if _v:
@@ -259,21 +260,14 @@ def build_onboarding_router(
         gateway = PayamgostarCrmGateway(
             CrmSettings(
                 base_url=base_url,
-                wsdl_url=wsdl_url,
                 username=username,
                 password=password,
-                crm_object_type_code=crm_object_type_code,
-                api_mode=api_mode,
                 verify_ssl=verify_ssl,
-                note_endpoint=note_endpoint,
                 person_type_key=person_type_key,
                 timeout_s=settings.crm.timeout_s,
-                # verify فقط خواندن می‌زند؛ write_back_enabled در اینجا روی
-                # مقدار سراسری تنظیم می‌شود تا رفتار verify با runtime یکسان بماند.
-                write_back_enabled=settings.crm.write_back_enabled,
             )
         )
-        # verify واقعی: auth + فراخوانی زنده + شمارش اشخاص (REST) یا WSDL (SOAP).
+        # verify واقعی (فقط‌خواندنی): auth + فراخوانی زنده + شمارش اشخاص (REST).
         # مانند upsert_connection، خطای غیرمنتظره به‌جای 500 خاموش به ۴۰۰/۵۰۲
         # تبدیل می‌شود و وضعیت UNVERIFIED با detail ساختاریافته ثبت می‌گردد.
         ok, detail = False, ""

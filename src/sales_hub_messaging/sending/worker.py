@@ -379,7 +379,6 @@ class SendWorker:
             external_message_id=getattr(result, "external_message_id", None),
             error_class=error_class,
             error_code=getattr(error, "code", None),
-            write_back_enabled=self._settings.crm.write_back_enabled,
         )
         # ⭐ observability: شمارش نتیجه و مدت فراخوانی آداپتور.
         _metrics.SENDS_TOTAL.labels(
