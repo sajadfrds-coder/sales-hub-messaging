@@ -230,6 +230,57 @@ def test_crm_gateway_has_no_write_methods() -> None:
     assert hasattr(gw, "verify_connection")
 
 
+def test_contact_sync_pace_and_caps() -> None:
+    """⭐ محافظت از پیام‌گستر: hard caps + کلید advisory lock پایدار."""
+    import inspect
+
+    from sales_hub_messaging.crm_sync import contacts as cs
+
+    # hard caps وجود دارند و معقول‌اند (نه 50_000/200 قدیمی)
+    assert cs.HARD_MAX_CONTACTS <= 5000, "max_contacts cap must be sane (anti-DoS)"
+    assert cs.HARD_MAX_PAGE_SIZE <= 100, "page_size cap must be sane"
+    assert cs.DEFAULT_PACE_S > 0, "must pace between pages (no hammering)"
+    # sync باید max_contacts/page_size را clamp کند
+    src = inspect.getsource(cs.ContactSyncService.sync)
+    assert "min(max_contacts, HARD_MAX_CONTACTS)" in src, "sync must clamp max_contacts"
+    assert "min(page_size, HARD_MAX_PAGE_SIZE)" in src, "sync must clamp page_size"
+    # pacing بین صفحات
+    assert "asyncio.sleep(pace_s)" in inspect.getsource(cs.ContactSyncService._sync_inner)
+    # advisory lock per-tenant
+    assert "pg_try_advisory_lock" in inspect.getsource(cs.ContactSyncService.sync)
+    # کلید پایدار و int64
+    k1 = cs._tenant_lock_key("tenant-abc")
+    k2 = cs._tenant_lock_key("tenant-abc")
+    k3 = cs._tenant_lock_key("tenant-xyz")
+    assert k1 == k2, "lock key must be deterministic per tenant"
+    assert k1 != k3, "lock key must differ per tenant"
+    assert -(2**63) <= k1 < 2**63, "lock key must fit postgres bigint"
+
+
+def test_verify_cooldown_logic() -> None:
+    """⭐ محافظت از قفل حساب: verify cooldown per-tenant."""
+    from sales_hub_messaging.api import onboarding as onb
+
+    # پاک‌سازی حالت ماژول
+    onb._last_verify_at.clear()
+    onb._last_verify_credfail_at.clear()
+    # اولین verify مجاز است
+    assert onb._verify_cooldown_remaining("t1") == 0.0
+    # پس از یک verify موفق، cooldown فعال می‌شود
+    onb._mark_verify_done("t1", credentials_failed=False)
+    assert onb._verify_cooldown_remaining("t1") > 0, "must cool down after verify"
+    # tenant دیگر مجاز است (per-tenant)
+    assert onb._verify_cooldown_remaining("t2") == 0.0
+    # خطای اعتبار → cooldown طولانی‌تر
+    onb._last_verify_at.clear()
+    onb._last_verify_credfail_at.clear()
+    onb._mark_verify_done("t1", credentials_failed=True)
+    wait = onb._verify_cooldown_remaining("t1")
+    assert wait >= onb._VERIFY_CREDFAIL_COOLDOWN_S - 1, "credentials failure needs long backoff"
+    # کدهای auth-failure مشخص‌اند
+    assert onb._VERIFY_COOLDOWN_S > 0
+
+
 def test_ssrf_guard() -> None:
     """⭐ SSRF guard: reject private/loopback/link-local hosts; allow public."""
     from sales_hub_messaging.net_guard import UrlValidationError, validate_outbound_url
@@ -849,6 +900,8 @@ if __name__ == "__main__":
     # ---- round-8: Payamgostar READ-ONLY (no writes anywhere) ----
     test("CRM read-only structural (no write fields)", test_crm_readonly_structural)
     test("CRM gateway has no write methods", test_crm_gateway_has_no_write_methods)
+    test("contact-sync pace + hard caps + advisory lock", test_contact_sync_pace_and_caps)
+    test("verify cooldown per-tenant (account-lock guard)", test_verify_cooldown_logic)
     # ---- new audit-pass tests ----
     test("SSRF guard (reject private/loopback, allow dev)", test_ssrf_guard)
     test("storage_key path traversal guard", test_storage_path_traversal)

@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import logging
 from typing import Any
 
@@ -27,6 +29,7 @@ from sales_hub_messaging.crm.phones import (
     render_phones_json,
 )
 from sales_hub_messaging.domain.enums import Channel, ConsentEventType
+from sales_hub_messaging.domain.ports import CrmError
 from sales_hub_messaging.sending import outbox
 from sales_hub_messaging.tenancy import store
 from sales_hub_messaging.tenancy.crm import TenantCrmResolver
@@ -34,11 +37,27 @@ from sales_hub_messaging.tenancy.crm import TenantCrmResolver
 logger = logging.getLogger(__name__)
 
 #: کانال‌هایی که «شماره موبایل» را به‌عنوان handle می‌پذیرند — فقط برای این
-#: کانال‌ها ثبت خودکار مخاطبِ سینک‌شده معنا دارد (بات‌ها chat_id می‌خواهند).
+#: کانال‌ها ثبت خودکار مخاطبِ سینک‌شده معنا دارد (بات‌ها chat_id می‌خواند).
 PHONE_BASED_CHANNELS = (Channel.BALE_SAFIR, Channel.TELEGRAM_USER)
 
 #: سقف ایمنی هر اجرا — جلوگیری از حلقهٔ بی‌پایان روی پاسخ‌های غیرمنتظره.
 DEFAULT_MAX_CONTACTS = 2000
+#: ⭐ سقف سخت سرور — فراخواننده (حتی API) نمی‌تواند بالاتر از این بخواهد؛
+#: جلوگیری از DoS علیه پیام‌گستر با max_contacts/page_size غول‌پیکر.
+HARD_MAX_CONTACTS = 5000
+HARD_MAX_PAGE_SIZE = 100
+#: ⭐ فاصلهٔ حداقل بین هر صفحهٔ find_persons (ثانیه) — برای اینکه سینک،
+#: پیام‌گستر را بمباران نکند (rate pacing). صفر = هم‌چنان تهاجمی.
+DEFAULT_PACE_S = 0.25
+#: ⭐ تعداد تلاش مجدد روی خطای موقتِ یک صفحه (با backoff) — تا یک نوسان
+#: گذرا کل سینک را قطع نکند، بی‌آنکه سرور را زیر بار retry ببرد.
+MAX_PAGE_RETRIES = 3
+PAGE_RETRY_BASE_S = 1.0
+
+
+def _tenant_lock_key(tenant_id: str) -> int:
+    """کلید int64 پایدار برای pg_advisory_lock per-tenant (cross-worker)."""
+    return int.from_bytes(hashlib.sha1(tenant_id.encode()).digest()[:8], "big", signed=True)
 
 
 class ContactSyncService:
@@ -47,13 +66,55 @@ class ContactSyncService:
         self._resolver = resolver
 
     async def sync(
-        self, tenant_id: str, *, max_contacts: int = DEFAULT_MAX_CONTACTS, page_size: int = 50
+        self,
+        tenant_id: str,
+        *,
+        max_contacts: int = DEFAULT_MAX_CONTACTS,
+        page_size: int = 50,
+        pace_s: float = DEFAULT_PACE_S,
     ) -> dict[str, Any]:
         """سینک کامل اشخاص پیام‌گستر — idempotent و قابل تکرار (upsert).
 
         خروجی: آمار اجرا (contacts_upserted، pages_fetched، total، run_id).
         خطاها در crm_contact_sync_runs ثبت و دوباره raise می‌شوند.
+
+        ⭐ محافظت از پیام‌گستر (خواستهٔ کاربر: «سینک فقط بخواند، ولی اختلال
+        نیندازد»):
+          * **قفل همزمانی per-tenant** (pg_advisory_lock): فقط یک سینک هم‌زمان
+            برای هر مستأجر اجرا می‌شود — فراخوانی دوم → ``crm_sync_busy``.
+            از بمباران هم‌زمان auth/person/find و قفل حساب جلوگیری می‌کند.
+          * **سقف سخت**: max_contacts/page_size به HARD_MAX_* محدود می‌شوند
+            تا یک درخواست نتواند ۵۰٬۰۰۰ مخاطب (= صدها find_persons) بکشد.
+          * **Pacing**: بین هر صفحه ``pace_s`` ثانیه مکث → rate تهاجمی نیست.
+          * **Retry محدود با backoff**: خطای موقتِ یک صفحه، با فاصلهٔ فزاینده
+            تکرار می‌شود (نه بی‌نهایت، نه فوری) تا نوسان گذرا کل سینک را نبرد.
         """
+        max_contacts = max(1, min(max_contacts, HARD_MAX_CONTACTS))
+        page_size = max(1, min(page_size, HARD_MAX_PAGE_SIZE))
+        pace_s = max(0.0, min(pace_s, 2.0))
+
+        lock_key = _tenant_lock_key(tenant_id)
+        guard = await self._pool.acquire()
+        try:
+            got = await guard.fetchval("SELECT pg_try_advisory_lock($1)", lock_key)
+            if not got:
+                raise CrmError(
+                    "crm_sync_busy",
+                    "سینک مخاطبین برای این مستأجر در حال اجراست؛ چند لحظه بعد تلاش کنید.",
+                    transient=True,
+                )
+            try:
+                return await self._sync_inner(
+                    tenant_id, max_contacts, page_size, pace_s
+                )
+            finally:
+                await guard.execute("SELECT pg_advisory_unlock($1)", lock_key)
+        finally:
+            await self._pool.release(guard)
+
+    async def _sync_inner(
+        self, tenant_id: str, max_contacts: int, page_size: int, pace_s: float
+    ) -> dict[str, Any]:
         run_id = await self._start_run(tenant_id)
         upserted = 0
         pages = 0
@@ -61,26 +122,27 @@ class ContactSyncService:
             gateway = await self._resolver.get(tenant_id)
             page_number = 1
             while upserted < max_contacts:
-                page: PersonPage = await gateway.find_persons(
-                    page_number=page_number, page_size=page_size
+                page: PersonPage = await self._find_page_with_retry(
+                    gateway, page_number=page_number, page_size=page_size
                 )
                 pages += 1
                 if not page.items:
                     break
                 # ⭐ پرفورمنس: به‌جای N+1 (هر شخص یک pool.acquire + یک INSERT)،
-                # کل صفحه را در یک دستور multi-row unnest upsert می‌کنیم. ۵۰
-                # مخاطب: ۵۰ checkout → ۱. برای ۲۰۰۰ مخاطب: ~۴۰ صفحه × ۱ = ۴۰
-                # دستور به‌جای ۲۰۰۰.
+                # کل صفحه را در یک دستور multi-row unnest upsert می‌کنیم.
                 remaining = max_contacts - upserted
                 batch = page.items[:remaining]
                 page_contacts = [_person_to_contact(p) for p in batch]
-                n = await store.upsert_crm_contacts_bulk(self._pool, tenant_id, page_contacts)
+                await store.upsert_crm_contacts_bulk(self._pool, tenant_id, page_contacts)
                 upserted += len(batch)
                 if upserted >= max_contacts:
                     break
                 if len(page.items) < page_size:
                     break
                 page_number += 1
+                # ⭐ pacing: بین صفحات مکث تا پیام‌گستر زیر بارِ صف‌پیچ سریع نرود.
+                if pace_s > 0:
+                    await asyncio.sleep(pace_s)
         except Exception as exc:
             await self._finish_run(
                 run_id, status="FAILED", error=f"{type(exc).__name__}: {exc}"[:500]
@@ -96,6 +158,25 @@ class ContactSyncService:
             "pages_fetched": pages,
             "max_contacts": max_contacts,
         }
+
+    async def _find_page_with_retry(
+        self, gateway: Any, *, page_number: int, page_size: int
+    ) -> PersonPage:
+        """یک صفحه با retry محدودِ backoff روی خطای موقت — خطای قطعی فوراً می‌رود."""
+        last_exc: Exception | None = None
+        for attempt in range(1, MAX_PAGE_RETRIES + 1):
+            try:
+                return await gateway.find_persons(
+                    page_number=page_number, page_size=page_size
+                )
+            except CrmError as exc:
+                if not exc.transient:
+                    raise
+                last_exc = exc
+                # backoff فزاینده: 1s, 2s, 4s — سرور شلوغ را آزار نمی‌دهد.
+                await asyncio.sleep(PAGE_RETRY_BASE_S * (2 ** (attempt - 1)))
+        assert last_exc is not None
+        raise last_exc
 
     async def register_for_sending(
         self,

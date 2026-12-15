@@ -43,6 +43,40 @@ from sales_hub_messaging.tenancy.store import Tenant
 
 logger = logging.getLogger(__name__)
 
+# ⭐ محافظت از قفل حساب پیام‌گستر: هر فراخوانی PUT /me/crm-config یک verify
+# زنده (auth واقعی) می‌زند. اگر رمز اشتباه باشد یا کاربر پشت‌سرهم retry کند،
+# پیام‌گستر حساب را بعد از چند تلاش قفل می‌کند (403). این cooldown در-فرآیندی
+# (per-tenant) حداقل فاصلهٔ بین verifyها را نگه می‌دارد.
+# ⚠️ تک‌پردازسه‌ای است؛ برای چند worker به Redis/DB-based limiter نیاز است.
+_VERIFY_COOLDOWN_S = 15.0
+_VERIFY_CREDFAIL_COOLDOWN_S = 60.0  # خطای اعتبار → backoff طولانی‌تر
+_last_verify_at: dict[str, float] = {}
+_last_verify_credfail_at: dict[str, float] = {}
+
+
+def _verify_cooldown_remaining(tenant_id: str) -> float:
+    """ثانیهٔ باقی‌مانده تا مجاز بودن verify بعدی؛ 0 یعنی اکنون مجاز است."""
+    import time
+
+    now = time.monotonic()
+    cf = _last_verify_credfail_at.get(tenant_id)
+    if cf is not None and now - cf < _VERIFY_CREDFAIL_COOLDOWN_S:
+        return _VERIFY_CREDFAIL_COOLDOWN_S - (now - cf)
+    last = _last_verify_at.get(tenant_id)
+    if last is not None and now - last < _VERIFY_COOLDOWN_S:
+        return _VERIFY_COOLDOWN_S - (now - last)
+    return 0.0
+
+
+def _mark_verify_done(tenant_id: str, credentials_failed: bool) -> None:
+    """ثبت زمان verify پس از اجرا؛ اگر اعتبار رد شده backoff طولانی‌تر."""
+    import time
+
+    now = time.monotonic()
+    _last_verify_at[tenant_id] = now
+    if credentials_failed:
+        _last_verify_credfail_at[tenant_id] = now
+
 
 def build_onboarding_router(
     pool: Any, settings: Settings, require_internal_token: Any
@@ -268,17 +302,29 @@ def build_onboarding_router(
             )
         )
         # verify واقعی (فقط‌خواندنی): auth + فراخوانی زنده + شمارش اشخاص (REST).
-        # مانند upsert_connection، خطای غیرمنتظره به‌جای 500 خاموش به ۴۰۰/۵۰۲
-        # تبدیل می‌شود و وضعیت UNVERIFIED با detail ساختاریافته ثبت می‌گردد.
+        # ⭐ cooldown per-tenant: اگر verify اخیراً زده شده، شبکه را نمی‌زنیم تا
+        # پیام‌گستر با تلاش‌های زیاد حساب را قفل نکند. پیکربندی ذخیره شده ولی
+        # وضعیت UNVERIFIED می‌ماند تا بعد از cooldown دوباره تلاش کند.
         ok, detail = False, ""
-        try:
-            ok, detail = await gateway.verify_connection()
-        except CrmError as exc:
-            ok, detail = False, f"verify ناموفق: {exc}"
-        except Exception as exc:  # noqa: BLE001 — خطای ساخت آداپتور/شبکه
-            ok, detail = False, f"verify ناموفق: {exc}"
-        finally:
+        wait = _verify_cooldown_remaining(tenant.id)
+        if wait > 0:
+            ok, detail = False, (
+                f"تأیید اتصال هم‌اکنون مجاز نیست؛ {wait:.0f} ثانیه دیگر تلاش کنید "
+                "(cooldown برای جلوگیری از قفل حساب پیام‌گستر). پیکربندی ذخیره شد."
+            )
             await gateway.close()
+        else:
+            cred_fail = False
+            try:
+                ok, detail = await gateway.verify_connection()
+            except CrmError as exc:
+                ok, detail = False, f"verify ناموفق: {exc}"
+                cred_fail = exc.code in ("crm_invalid_credentials", "crm_account_locked")
+            except Exception as exc:  # noqa: BLE001 — خطای ساخت آداپتور/شبکه
+                ok, detail = False, f"verify ناموفق: {exc}"
+            finally:
+                await gateway.close()
+            _mark_verify_done(tenant.id, cred_fail)
         await store.mark_crm_verified(pool, tenant.id, ok=ok, detail=detail)
         return {"verified": ok, "detail": detail}
 
@@ -300,8 +346,10 @@ def build_onboarding_router(
     ) -> dict[str, Any]:
         body = body or {}
         try:
-            max_contacts = max(1, min(int(body.get("max_contacts", 2000)), 50_000))
-            page_size = max(1, min(int(body.get("page_size", 50)), 200))
+            # ⭐ سقف سخت (محافظت از پیام‌گستر): max_contacts ≤ 5000 و page_size
+            # ≤ 100 — یک درخواست نتواند صدها find_persons بکشد (DoS/قفل حساب).
+            max_contacts = max(1, min(int(body.get("max_contacts", 2000)), 5000))
+            page_size = max(1, min(int(body.get("page_size", 50)), 100))
         except (TypeError, ValueError) as exc:
             raise HTTPException(422, "max_contacts/page_size باید عدد باشد") from exc
         service = ContactSyncService(pool, TenantCrmResolver(pool, settings))
