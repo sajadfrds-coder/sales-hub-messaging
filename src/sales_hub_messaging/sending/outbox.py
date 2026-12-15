@@ -595,6 +595,15 @@ async def _maybe_create_crm_sync(
     ``PENDING`` بازمی‌گردد تا CrmSyncWorker با جدیدترین نتیجه sync کند — رفع
     باگ stale UNKNOWN که با ``DO NOTHING`` برای همیشه می‌ماند.
     """
+    # ⭐ رفع باگ race: دو آیتم هم‌مقصد که هم‌زمان finalize می‌شوند، هرکدام در
+    # تراکنش خودش has_open را چک می‌کند؛ زیر Read Committed، تراکنشِ A هنوز
+    # آیتم B را SENDING (uncommitted در txB) می‌بیند و برعکس → هر دو skip
+    # می‌کردند و صف CRM هرگز ساخته نمی‌شد و target در PROCESSING می‌ماند.
+    # قفل روی ردیف target، finalizeهای هم‌مقصد را سریال می‌کند؛ دومی بعد از
+    # commit اولی، has_open را با وضعیت به‌روز‌شده می‌بیند.
+    await conn.execute(
+        "SELECT id FROM send_request_targets WHERE id=$1 FOR UPDATE", target_id
+    )
     # EXISTS به‌جای count(*) — در اولین تطابق short-circuit می‌کند (M8).
     has_open = await conn.fetchval(
         "SELECT EXISTS (SELECT 1 FROM send_target_items "
@@ -770,7 +779,7 @@ async def requeue_stuck_items(
 
 
 async def cancel_items_for_revoked_contacts(
-    pool: asyncpg.Pool, *, write_back_enabled: bool = True
+    pool: asyncpg.Pool, *, write_back_enabled: bool = True, batch_limit: int = 500
 ) -> int:
     """سپردن آیتم‌های PENDING مشتریانی که رضایتشان لغو شده → CANCELLED.
 
@@ -778,19 +787,31 @@ async def cancel_items_for_revoked_contacts(
     و صف CRM sync به‌روز می‌شود تا درخواست به وضعیت پایانی برسد.
     """
     async with pool.acquire() as conn, conn.transaction():
+        # ⭐ رفع باگ: نسخهٔ قبلی UPDATE بدون LIMIT بود — لغو رضایت یک مخاطب با
+        # هزاران آیتم PENDING، یک تراکنش غول‌پیکر با قفل‌های زیاد می‌ساخت (همان
+        # lock-bloat که requeue_stuck_items با LIMIT 200 از آن پرهیز کرد). حالا
+        # با CTE محدود می‌شود و فراخوانی تا تخلیهٔ کامل تکرار می‌شود.
         affected = await conn.fetch(
             """
+            WITH candidates AS (
+                SELECT sti.id, sti.target_id
+                FROM send_target_items sti
+                JOIN send_request_targets t ON t.id = sti.target_id
+                JOIN customer_messenger_contacts c ON c.id = t.contact_id
+                WHERE sti.status = 'PENDING'
+                  AND (c.consent_status IS DISTINCT FROM 'GRANTED'
+                    OR c.status IS DISTINCT FROM 'VERIFIED')
+                LIMIT $1
+            )
             UPDATE send_target_items sti
             SET status='CANCELLED', finalized_at=now(),
                 last_error_class='permanent', last_error_code='consent_revoked',
                 updated_at=now()
-            FROM send_request_targets t, customer_messenger_contacts c
-            WHERE sti.target_id = t.id AND c.id = t.contact_id
-              AND sti.status = 'PENDING'
-              AND (c.consent_status IS DISTINCT FROM 'GRANTED'
-                OR c.status IS DISTINCT FROM 'VERIFIED')
+            FROM candidates
+            WHERE sti.id = candidates.id
             RETURNING sti.target_id
-            """
+            """,
+            int(batch_limit),
         )
         seen: set[str] = set()
         for row in affected:

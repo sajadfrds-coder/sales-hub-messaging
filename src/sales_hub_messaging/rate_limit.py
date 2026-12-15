@@ -108,7 +108,11 @@ class RedisTokenBucket:
     async def allow(self, key: str) -> bool:
         if self._rate <= 0:
             return True
-        now = time.monotonic()
+        # ⭐ رفع باگ: نسخهٔ قبلی time.monotonic() می‌فرستاد که epoch آن per-process
+        # و تصادفی است. در چند نمونه، ts ذخیره‌شده در Redis با now نمونهٔ دیگر
+        # غیرقابل‌مقایسه می‌شود → elapsed منفی/غول‌پیکر → bucket خراب. حالا
+        # time.time() (wall-clock) مشترک بین همهٔ نمونه‌ها استفاده می‌شود.
+        now = time.time()
         try:
             if self._sha is None:
                 self._sha = await self._redis.script_load(_REDIS_BUCKET_LUA)
@@ -118,6 +122,10 @@ class RedisTokenBucket:
             )
             return int(res) == 1
         except Exception as exc:  # noqa: BLE001 — قطعی Redis نباید وب‌هوک را بشکند
+            # ⭐ رفع باگ: SHA را باطل کنیم تا بعد از بازیابی اتصال یا SCRIPT FLUSH،
+            # دوباره script_load شود. نسخهٔ قبلی SHA stale را نگه می‌داشت و برای
+            # همیشه روی fallback در-فرایندی می‌ماند (auto-recovery نداشت).
+            self._sha = None
             logger.warning(
                 "rate-limit Redis در دسترس نیست (%s)؛ fallback در-فرایندی فعال شد",
                 type(exc).__name__,

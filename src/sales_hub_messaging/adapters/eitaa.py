@@ -37,6 +37,8 @@ from sales_hub_messaging.domain.ports import (
 
 class EitaaAdapter(MessagingAdapter, BaseHttpAdapter):
     channel = Channel.EITAA
+    # ⭐ ایتا idempotency ندارد و پیام را charge می‌کند → 5xx را UnknownSendError کن.
+    _idempotent = False
 
     def __init__(self, settings: EitaaSettings) -> None:
         if not settings.token:
@@ -96,9 +98,12 @@ class EitaaAdapter(MessagingAdapter, BaseHttpAdapter):
 
     @staticmethod
     def _result(body: dict) -> AdapterResult:
-        # ⭐ truthy به‌جای identity-check: سازگار با پاسخ‌هایی که ok را به‌صورت
-        # 1/"true" برمی‌گردانند (مطابق بقیهٔ آداپتورهای تلگرام‌مانند).
-        if not body.get("ok"):
+        # ⭐ رفع باگ: نسخهٔ قبلی ``if not body.get("ok")`` بود که truthy-check
+        # می‌کرد → پاسخ خطای ``{"ok": "false"}`` یا ``{"ok": "0"}`` به‌عنوان
+        # موفقیت ثبت می‌شد و پیام ارسال‌نشده «تحویل‌شده» می‌ماند. حالا فقط
+        # مقادیر واقعی موفقیت (True/1/"true") پذیرفته می‌شوند.
+        ok = body.get("ok")
+        if ok is not True and ok != 1 and str(ok).strip().lower() != "true":
             raise _body_error(body)
         return AdapterResult(
             external_message_id=None,  # ایتا شناسهٔ پیام باز نمی‌گرداند

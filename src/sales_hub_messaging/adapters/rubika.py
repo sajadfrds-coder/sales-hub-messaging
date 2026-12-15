@@ -40,6 +40,8 @@ from sales_hub_messaging.domain.ports import (
 
 class RubikaAdapter(MessagingAdapter, BaseHttpAdapter):
     channel = Channel.RUBIKA
+    # ⭐ روبیکا idempotency server-side ندارد → 5xx را UnknownSendError کن.
+    _idempotent = False
 
     def __init__(self, settings: RubikaSettings) -> None:
         if not settings.token:

@@ -37,6 +37,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from dataclasses import dataclass, field
@@ -127,6 +128,11 @@ class PayamgostarRestClient:
         self._note_body_style: str | None = None
         # کش مسیر find موفق برای dedup (None = هنوز امتحان نشده/پشتیبانی نمی‌شود)
         self._note_find_path: str | None = None
+        # ⭐ رفع باگ: قفل serialization روی re-auth. بدون آن، هر درخواست هم‌زمانی
+        # که 401 می‌گیرد، authenticate(force=True) جدا می‌زند → طوفان POST /auth
+        # → پیام‌گستر حساب را بعد از تلاش زیاد قفل می‌کند (403). fast-path (توکن
+        # معتبر) بیرون از قفل می‌ماند تا همهٔ درخواست‌ها سریال نشوند.
+        self._auth_lock = asyncio.Lock()
 
     async def close(self) -> None:
         await self._client.aclose()
@@ -140,71 +146,78 @@ class PayamgostarRestClient:
           * 401 → نام کاربری/رمز غلط؛ 403 → قفل موقت (تلاش زیاد)؛
           * خطای شبکه/TLS → عیب نشانی یا گواهی سرور.
         """
+        # fast-path بیرون از قفل: توکن معتبر → سریال‌سازی همهٔ درخواست‌ها نباید.
         if self._token and not force and time.monotonic() < self._token.expires_at:
             return self._token
-        last_error: Exception | None = None
-        for path in _AUTH_PATHS:
-            try:
-                response = await self._client.post(
-                    path,
-                    data={
-                        "grant_type": "password",
-                        "username": self._username,
-                        "password": self._password,
-                    },
-                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+        # ⭐ رفع باگ: re-auth را سریال کن تا طوفان 401 → طوفان POST /auth →
+        # قفل حساب (403) رخ ندهد. double-check زیر قفل: شاید coroutine دیگری
+        # در همین فاصله توکن تازه ساخته باشد.
+        async with self._auth_lock:
+            if self._token and not force and time.monotonic() < self._token.expires_at:
+                return self._token
+            last_error: Exception | None = None
+            for path in _AUTH_PATHS:
+                try:
+                    response = await self._client.post(
+                        path,
+                        data={
+                            "grant_type": "password",
+                            "username": self._username,
+                            "password": self._password,
+                        },
+                        headers={"Content-Type": "application/x-www-form-urlencoded"},
+                    )
+                except httpx.HTTPError as exc:
+                    # ⭐ wrap در CrmError تا ``raise last_error`` در انتهای تابع یک
+                    # خطای ساختاریافته با کد crm_auth_unreachable باشد (نه httpx
+                    # خام که از ``except CrmError`` عبور می‌کرد و به crm_unexpected
+                    # می‌رسید).
+                    last_error = CrmError(
+                        "crm_auth_unreachable",
+                        f"خطای شبکه روی {path}: {exc} — نشانی سرور و دسترسی شبکه را بررسی کنید.",
+                        transient=True,
+                    )
+                    logger.debug("auth %s خطای شبکه: %s", path, exc)
+                    continue
+                if response.status_code in (401, 403):
+                    # مسیرهای auth هر دو همین معنا را دارند؛ نیازی به امتحان v2 نیست.
+                    raise _auth_error(response.status_code, path)
+                if response.status_code >= 500:
+                    last_error = CrmError(
+                        "crm_server_error",
+                        f"سرور پیام‌گستر روی {path} خطای {response.status_code} داد؛ "
+                        "چند لحظه بعد دوباره امتحان کنید.",
+                        transient=True,
+                    )
+                    continue
+                if response.status_code >= 400:
+                    last_error = CrmError(
+                        "crm_auth_endpoint_rejected",
+                        f"پاسخ {response.status_code} از {path}: {response.text[:200]}",
+                        transient=False,
+                    )
+                    continue
+                token = _parse_token(response, path)
+                if token is None:
+                    last_error = CrmError(
+                        "crm_auth_bad_payload",
+                        f"پاسخ auth روی {path} فاقد access_token است: {response.text[:200]}",
+                        transient=False,
+                    )
+                    continue
+                self._token = token
+                logger.info(
+                    "پیام‌گستر: احراز هویت REST موفق (path=%s، انقضا تا %ds بعد)",
+                    token.auth_path,
+                    max(0, int(token.expires_at - time.monotonic())),
                 )
-            except httpx.HTTPError as exc:
-                # ⭐ wrap در CrmError تا ``raise last_error`` در انتهای تابع یک
-                # خطای ساختاریافته با کد crm_auth_unreachable باشد (نه httpx
-                # خام که از ``except CrmError`` عبور می‌کرد و به crm_unexpected
-                # می‌رسید).
-                last_error = CrmError(
-                    "crm_auth_unreachable",
-                    f"خطای شبکه روی {path}: {exc} — نشانی سرور و دسترسی شبکه را بررسی کنید.",
-                    transient=True,
-                )
-                logger.debug("auth %s خطای شبکه: %s", path, exc)
-                continue
-            if response.status_code in (401, 403):
-                # مسیرهای auth هر دو همین معنا را دارند؛ نیازی به امتحان v2 نیست.
-                raise _auth_error(response.status_code, path)
-            if response.status_code >= 500:
-                last_error = CrmError(
-                    "crm_server_error",
-                    f"سرور پیام‌گستر روی {path} خطای {response.status_code} داد؛ "
-                    "چند لحظه بعد دوباره امتحان کنید.",
-                    transient=True,
-                )
-                continue
-            if response.status_code >= 400:
-                last_error = CrmError(
-                    "crm_auth_endpoint_rejected",
-                    f"پاسخ {response.status_code} از {path}: {response.text[:200]}",
-                    transient=False,
-                )
-                continue
-            token = _parse_token(response, path)
-            if token is None:
-                last_error = CrmError(
-                    "crm_auth_bad_payload",
-                    f"پاسخ auth روی {path} فاقد access_token است: {response.text[:200]}",
-                    transient=False,
-                )
-                continue
-            self._token = token
-            logger.info(
-                "پیام‌گستر: احراز هویت REST موفق (path=%s، انقضا تا %ds بعد)",
-                token.auth_path,
-                max(0, int(token.expires_at - time.monotonic())),
+                return token
+            raise last_error or CrmError(
+                "crm_auth_unreachable",
+                f"هیچ‌کدام از مسیرهای auth ({'، '.join(_AUTH_PATHS)}) پاسخ ندادند؛ "
+                "نشانی سرور و دسترسی شبکه را بررسی کنید.",
+                transient=True,
             )
-            return token
-        raise last_error or CrmError(
-            "crm_auth_unreachable",
-            f"هیچ‌کدام از مسیرهای auth ({'، '.join(_AUTH_PATHS)}) پاسخ ندادند؛ "
-            "نشانی سرور و دسترسی شبکه را بررسی کنید.",
-            transient=True,
-        )
 
     async def ping(self) -> str:
         """GET /api با توکن — سالم‌بودن نشست را تأیید می‌کند؛ متن پاسخ برمی‌گردد."""

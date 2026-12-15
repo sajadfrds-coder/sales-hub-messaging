@@ -59,6 +59,18 @@ def encrypt(value: str) -> str:
 
 def decrypt(value: str) -> str:
     if _fernet is None:
+        # ⭐ رفع باگ fail-open: نسخهٔ قبلی همیشه مقدار خام را برمی‌گرداند. اگر
+        # MASTER_KEY روزی تنظیم شده (ciphertext ذخیره شده) و بعد خالی/فراموش
+        # شده باشد، decrypt ciphertext خام را برمی‌گرداند → json.loads در
+        # store.get_connection_config/get_crm_config کرش می‌کند یا ciphertext
+        # در trace نشت می‌کند. حالا اگر مقدار شکل ciphertext فرنت داشته باشد
+        # (پیشوند gAAAAA) fail-CLOSED می‌شود؛ فقط plaintext واقعی round-trip
+        # می‌ماند (سازگار با dev بدون کلید).
+        if isinstance(value, str) and value.startswith("gAAAAA"):
+            raise ValueError(
+                "رمزگشایی ناموفق؛ مقدار ciphertext است ولی MASTER_KEY تنظیم "
+                "نشده. SHM_SECURITY__MASTER_KEY را تنظیم کنید."
+            )
         return value
     try:
         return _fernet.decrypt(value.encode()).decode()

@@ -70,6 +70,9 @@ def _stat_for_bootstrap(file_path: Path, size_bytes: int) -> _Stat:
 
 class BaleAdapter(MessagingAdapter, BaseHttpAdapter):
     channel = Channel.BALE
+    # ⭐ Bale Bot API idempotency server-side ندارد → 5xx را UnknownSendError کن
+    # (نه Transient) تا retry خودکار دوبل‌شارژ نکند.
+    _idempotent = False
 
     def __init__(self, settings: BaleSettings) -> None:
         if not settings.token:

@@ -72,12 +72,19 @@ class TelegramUserAdapter(MessagingAdapter):
     # ------------------------------------------------------------- lifecycle
     async def start(self) -> None:
         await self._client.connect()
-        if not await self._client.is_user_authorized():
-            raise PermanentSendError(
-                "telegram_session_unauthorized",
-                "session حساب شخصی معتبر نیست؛ ساخت session باید در فرایند "
-                "کنترل‌شدهٔ login (CLI) انجام شود و رشتهٔ آن رمزنگاری‌شده ذخیره گردد.",
-            )
+        # ⭐ رفع باگ: نسخهٔ قبلی روی unauthorized بدون disconnect خطا پرتاب می‌کرد
+        # → سوکت Telethon (و اتصال SOCKS proxy) نشت می‌کرد؛ در مسیر tenancy این
+        # برای هر مستأجرِ misconfigured تکرار می‌شد. حالا در finally بسته می‌شود.
+        try:
+            if not await self._client.is_user_authorized():
+                raise PermanentSendError(
+                    "telegram_session_unauthorized",
+                    "session حساب شخصی معتبر نیست؛ ساخت session باید در فرایند "
+                    "کنترل‌شدهٔ login (CLI) انجام شود و رشتهٔ آن رمزنگاری‌شده ذخیره گردد.",
+                )
+        except PermanentSendError:
+            await self._client.disconnect()
+            raise
 
     async def close(self) -> None:
         await self._client.disconnect()
@@ -193,17 +200,41 @@ def _rpc_to_error(exc: errors.RPCError) -> SendError:
 
 
 def _to_telethon_proxy(proxy: str | None) -> Any:
-    """تبدیل رشتهٔ proxy به شکل قابل‌فهم Telethon (socks5/http)."""
+    """تبدیل رشتهٔ proxy به شکل قابل‌فهم Telethon (socks5/http).
+
+    ⭐ رفع باگ: نسخهٔ قبلی با ``rpartition(":")`` کار می‌کرد و برای proxy
+    احراز‌هویت‌شده مثل ``socks5://user:pass@host:1080``، host را
+    ``user:pass@host`` می‌کرد و credentials را بی‌صدا رها می‌کرد → اتصال به
+    host نامعتبر شکست می‌خورد. حالا با urlsplit صحیح تجزیه می‌شود و در صورت
+    وجود username/password، تاپل ۵‌عضوی ``(scheme, host, port, user, pass)``
+    برمی‌گردد (python-socks این قالب را می‌پذیرد).
+    """
     if not proxy:
         return None
-    scheme, _, hostport = proxy.partition("://")
-    if not hostport:
+    from urllib.parse import urlsplit
+
+    parsed = urlsplit(proxy)
+    scheme = parsed.scheme
+    host = parsed.hostname
+    # ⭐ parsed.port برای پورت غیرعددی (مثل 'abc') ValueError می‌دهد؛ باید
+    # با try/except بگیریم تا با proxy نامعتبر، None برگردانیم (نه crash).
+    try:
+        port = parsed.port
+    except ValueError:
+        logger.warning("proxy با پورت غیرعددی نادیده گرفته شد: %r", proxy)
         return None
-    host, _, port = hostport.rpartition(":")
     # ⭐ اعتبارسنجی: رشتهٔ بدون پورت (مثل socks5://host) یا پورت غیرعددی قبلاً
     # ValueError می‌داد و کل startup را با traceback مبهم سقوط می‌داد. اکنون None
     # برمی‌گرداند و هشدار لاگ می‌شود تا startup ادامه یابد.
-    if not host or not port.isdigit():
+    if not scheme or not host or not port:
         logger.warning("proxy نامعتبر نادیده گرفته شد: %r", proxy)
         return None
-    return (scheme, host, int(port))
+    if scheme not in ("socks5", "socks4", "http", "https"):
+        logger.warning("proxy با scheme نامشخص نادیده گرفته شد: %r", proxy)
+        return None
+    if parsed.username or parsed.password:
+        from urllib.parse import unquote
+        # ⭐ urlsplit credentialها را URL-encoded برمی‌گرداند (مثل us%40er)؛
+        # python-socks/Telethon مقدار decoded می‌خواهد.
+        return (scheme, host, port, unquote(parsed.username), unquote(parsed.password))
+    return (scheme, host, port)

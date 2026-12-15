@@ -61,6 +61,14 @@ def stat_document(file_path: Path) -> int:
 
 
 class BaseHttpAdapter:
+    # ⭐ رفع باگ double-billing: آداپتورهایی که providerشان idempotency
+    # server-side ندارد (Bale Bot API، Telegram Bot، Eitaa، Rubika) باید این
+    # را False کنند. وقتی False است، 5xx به‌جای TransientSendError،
+    # UnknownSendError پرتاب می‌کند — چون پیام ممکن است enqueue/charge شده
+    # باشد و retry خودکار = ارسال/شارژ مضاعف. آداپتورهای با idempotency واقعی
+    # (Bale Safir با request_id) روی True می‌مانند.
+    _idempotent: bool = True
+
     def __init__(
         self,
         *,
@@ -155,6 +163,15 @@ class BaseHttpAdapter:
                 detail={"body": _safe_body(response)},
             )
         if response.status_code >= 500:
+            # ⭐ API بدون idempotency: 5xx ممکن است پس از enqueue/charge رخ دهد
+            # → UnknownSendError (نه Transient) تا retry خودکار دوبل‌شارژ نکند.
+            if not self._idempotent:
+                raise UnknownSendError(
+                    f"http_{response.status_code}",
+                    f"سرور {response.status_code} — ممکن است پیام ارسال شده باشد؛ "
+                    "reconcile لازم (API idempotency ندارد).",
+                    detail={"body": _safe_body(response)},
+                )
             raise TransientSendError(
                 f"http_{response.status_code}",
                 detail={"body": _safe_body(response)},

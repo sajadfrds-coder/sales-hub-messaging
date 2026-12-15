@@ -19,6 +19,7 @@ import asyncpg
 from sales_hub_messaging.config import CrmSettings, Settings
 from sales_hub_messaging.crm.payamgostar import PayamgostarCrmGateway
 from sales_hub_messaging.domain.ports import CrmError, CrmGateway
+from sales_hub_messaging.net_guard import UrlValidationError, validate_outbound_url
 from sales_hub_messaging.tenancy import store
 from sales_hub_messaging.tenancy.store import SYSTEM_TENANT_ID
 
@@ -46,6 +47,25 @@ class TenantCrmResolver:
                 return gateway
             config = await store.get_crm_config(self._pool, tenant_id)
             if config is not None:
+                # ⭐ رفع باگ SSRF: URLهای CRM مستأجر (base_url/wsdl_url/note_endpoint)
+                # مستقیماً در PayamgostarCrmGateway می‌روند که با username/password
+                # به آن نشانی درخواست می‌زند. بدون اعتبارسنجی، مستأجر می‌تواند
+                # http://169.254.169.254 یا نشانی داخلی ثبت کند → سرور با اعتبار
+                # به آن درخواست می‌زد (SSRF + نشت اعتبار). مسیر write (onboarding)
+                # اعتبارسنجی می‌کند ولی این لایهٔ defense-in-depth در read است تا
+                # ردیف‌های قدیمی/مستقیم-INSERTشده را هم بگیرد.
+                for _f in ("base_url", "wsdl_url", "note_endpoint"):
+                    _v = (config.get(_f) or "").strip()
+                    if _v:
+                        try:
+                            validate_outbound_url(_v, field=_f)
+                        except UrlValidationError as exc:
+                            raise CrmError(
+                                "crm_ssrf_blocked",
+                                f"نشانی CRM مستأجر برای {_f} رد شد: {exc}. "
+                                "نشانی داخلی/خصوصی مجاز نیست.",
+                                transient=False,
+                            ) from exc
                 gateway = PayamgostarCrmGateway(
                     CrmSettings(
                         base_url=config.get("base_url", ""),

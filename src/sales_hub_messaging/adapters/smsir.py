@@ -72,6 +72,9 @@ def to_smsir_mobile(raw: str) -> str:
 
 class SmsIrAdapter(MessagingAdapter, BaseHttpAdapter):
     """پیامک واقعی GSM — فقط متن؛ برای مخاطبانی که بله ندارند."""
+    # ⭐ SMS.ir idempotency ندارد و پیام را charge می‌کند → 5xx را UnknownSendError
+    # کن (send_text هم همین تبدیل را داشت؛ حالا در源头 http_base انجام می‌شود).
+    _idempotent = False
 
     channel = Channel.SMSIR
 

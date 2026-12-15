@@ -256,6 +256,14 @@ async def route_crm_audience(
                 )
                 stats.consent_granted_auto += 1
             else:
+                # ⭐ رفع باگ: شمارهٔ تکراری در کمپین. دو ردیف CRM با همان phone_hash
+                # هر دو به همان مخاطب موجود نگاشته می‌شوند؛ بدون این گارد،
+                # record_consent(GRANTED) دوبار صدا زده می‌شد و stats تورم
+                # می‌کرد (sms_map قبل از حلقه ساخته شده و consent_status stale است).
+                if phone_hash in seen_phones:
+                    stats.duplicates_merged += 1
+                    continue
+                seen_phones.add(phone_hash)
                 contact_id = str(existing["id"])
                 if existing["consent_status"] != "GRANTED":
                     # مخاطبِ موجودِ بدون رضایت — فقط با auto_consent فعال می‌شود

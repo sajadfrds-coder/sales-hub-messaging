@@ -143,10 +143,12 @@ def build_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(503, "db unavailable") from None
 
     @app.get("/metrics", tags=["ops"])
-    async def metrics(_requester: Requester = Depends(require_requester)) -> Response:
-        # ⭐ Prometheus exposition. پشت require_token (مثل سایر endpointهای محافظت‌شده)
-        # چون عمق صف و حجم ارسال دادهٔ عملیاتی/تجاری است و نباید عمومی باشد.
-        # اسکراپر توکن را با هدر X-API-Key می‌فرستد.
+    async def metrics(requester: Requester = Depends(require_requester)) -> Response:
+        # ⭐ رفع باگ: /metrics متریک‌های سراسری (حجم ارسال، عمق صف) را بدون
+        # برچسب مستأجر exposes می‌کرد و با کلید tenant قابل scrape بود → نشت
+        # متقابل دادهٔ تجاری بین مستأجران. حالا فقط ادمین (sends-key) مجاز است.
+        if not requester.admin:
+            raise HTTPException(403, "metrics فقط با کلید ادمین قابل دسترسی است")
         from sales_hub_messaging import metrics as metrics_mod
         if not metrics_mod.is_enabled():
             raise HTTPException(
@@ -289,8 +291,11 @@ def build_app(settings: Settings | None = None) -> FastAPI:
             spec = campaign.parse_campaign_body(body)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
+        # ⭐ رفع باگ: کلید idempotency ادمین بدون prefix بود و با UNIQUE سراسری
+        # coll می‌کرد → دو درخواست ادمین برای مستأجران مختلف با同じ هدر، دومین
+        # را به‌عنوان «تکراری» اولی برمی‌گرداند. حالا با prefix admin: جدا می‌شود.
         scoped_key = (
-            idempotency_key if requester.admin else f"{requester.tenant_id}:{idempotency_key}"
+            f"admin:{idempotency_key}" if requester.admin else f"{requester.tenant_id}:{idempotency_key}"
         )
         try:
             result = await campaign.create_campaign(

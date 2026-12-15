@@ -766,6 +766,133 @@ def test_safir_warns_no_idem_key() -> None:
             pass
 
 
+def test_eitaa_strict_ok_check() -> None:
+    """⭐ رفع باگ: {'ok': 'false'} یا {'ok': '0'} نباید به‌عنوان موفقیت ثبت شوند.
+    نسخهٔ قبلی truthy-check می‌کرد → پیام ارسال‌نشده «تحویل‌شده» می‌ماند.
+    """
+    from sales_hub_messaging.adapters.eitaa import EitaaAdapter
+    from sales_hub_messaging.domain.ports import PermanentSendError
+
+    # ok=True → موفقیت
+    res = EitaaAdapter._result({"ok": True})
+    assert res.external_message_id is None
+
+    # ok="false" → باید خطا (نه truthy-pass)
+    try:
+        EitaaAdapter._result({"ok": "false"})
+        raise AssertionError("{'ok': 'false'} must NOT be recorded as success")
+    except PermanentSendError:
+        pass
+
+    # ok="0" → باید خطا
+    try:
+        EitaaAdapter._result({"ok": "0"})
+        raise AssertionError("{'ok': '0'} must NOT be recorded as success")
+    except PermanentSendError:
+        pass
+
+    # ok=1 → موفقیت (عدد صحیح legit)
+    res = EitaaAdapter._result({"ok": 1})
+    assert res.external_message_id is None
+
+
+def test_http_base_idempotent_flag() -> None:
+    """⭐ رفع double-billing: آداپتورهای بدون idempotency server-side باید
+    _idempotent=False داشته باشند تا 5xx → UnknownSendError (نه Transient → retry)."""
+    import inspect
+    from sales_hub_messaging.adapters.bale import BaleAdapter
+    from sales_hub_messaging.adapters.bale_safir import BaleSafirAdapter
+    from sales_hub_messaging.adapters.eitaa import EitaaAdapter
+    from sales_hub_messaging.adapters.http_base import BaseHttpAdapter
+    from sales_hub_messaging.adapters.rubika import RubikaAdapter
+    from sales_hub_messaging.adapters.smsir import SmsIrAdapter
+    from sales_hub_messaging.adapters.telegram_bot import TelegramBotAdapter
+
+    # غیر-idempotent → False (retry روی 5xx = دوبل‌شارژ)
+    for cls in (BaleAdapter, TelegramBotAdapter, EitaaAdapter, RubikaAdapter, SmsIrAdapter):
+        assert cls._idempotent is False, (
+            f"{cls.__name__} must set _idempotent=False (no server-side idempotency)"
+        )
+    # Bale Safir با request_id → True (retry ایمن است)
+    assert BaleSafirAdapter._idempotent is True, "BaleSafir has request_id idempotency → True"
+    # http_base._post باید branch not self._idempotent داشته باشد
+    src = inspect.getsource(BaseHttpAdapter._post)
+    assert "not self._idempotent" in src, "_post must branch on _idempotent for 5xx"
+    assert "UnknownSendError" in src, "_post must raise UnknownSendError when non-idempotent 5xx"
+
+
+def test_rate_limit_redis_wallclock_and_sha_reset() -> None:
+    """⭐ رفع باگ: RedisTokenBucket باید time.time() (wall-clock) استفاده کند
+    (نه monotonic per-process) و روی خطا _sha=None را reset کند."""
+    import inspect
+    from sales_hub_messaging.rate_limit import RedisTokenBucket
+
+    src = inspect.getsource(RedisTokenBucket.allow)
+    # حذف کامنت‌ها تا فقط کد واقعی بررسی شود (کامنت‌ها به باگ قدیمی اشاره دارند).
+    code_only = "\n".join(
+        ln for ln in src.splitlines() if not ln.lstrip().startswith("#")
+    )
+    assert "time.time()" in code_only, "must use wall-clock time.time() for shared Redis state"
+    assert "time.monotonic" not in code_only, "must NOT use per-process monotonic in shared Redis"
+    assert "self._sha = None" in code_only, "must reset _sha on failure for auto-recovery"
+
+
+def test_security_decrypt_failclosed_ciphertext() -> None:
+    """⭐ رفع باگ fail-open: decrypt وقتی fernet None است ولی مقدار ciphertext است،
+    باید fail-closed کند (نه برگرداندن ciphertext خام → crash/leak در json.loads)."""
+    from sales_hub_messaging import security
+
+    # شبیه‌سازی «کلید روزی تنظیم شده (ciphertext ذخیره شده) ولی حالا غایب»:
+    # مستقیماً _fernet=None می‌گذاریم (init("") اگر _fernet قبلاً set شده باشد،
+    # آن را پاک نمی‌کند — فقط هشدار می‌دهد).
+    saved_fernet = security._fernet
+    security._fernet = None
+    security._plaintext_warned = True  # silence warning noise
+    try:
+        # plaintext واقعی round-trip می‌ماند (سازگار با dev)
+        assert security.decrypt("hello") == "hello", "plaintext must round-trip when no key"
+        # مقدار ciphertext-like → fail-closed (raise)
+        try:
+            security.decrypt("gAAAAA something")
+            raise AssertionError("ciphertext without key must raise (fail-closed)")
+        except ValueError:
+            pass
+    finally:
+        # بازگردانی کلید واقعی برای سایر تست‌ها
+        security._fernet = saved_fernet
+
+
+def test_metrics_admin_only() -> None:
+    """⭐ رفع باگ: /metrics متریک‌های سراسری را exposes می‌کند و نباید با کلید
+    tenant قابل scrape باشد → فقط ادمین مجاز."""
+    import inspect
+    from sales_hub_messaging.api import app as app_mod
+
+    src = inspect.getsource(app_mod)
+    idx = src.index('"/metrics"')
+    section = src[idx:idx + 800]
+    assert "requester.admin" in section, "/metrics must check requester.admin"
+    assert "403" in section, "/metrics must return 403 for non-admin"
+
+
+def test_telegram_user_proxy_with_credentials() -> None:
+    """⭐ رفع باگ: proxy احراز‌هویت‌شده باید credentials را حفظ کند (نسخهٔ قبلی
+    رها می‌کرد → اتصال به host نامعتبر شکست می‌خورد)."""
+    from sales_hub_messaging.adapters.telegram_user import _to_telethon_proxy
+
+    # proxy با credentials → تاپل ۵‌عضوی (scheme, host, port, user, pass)
+    result = _to_telethon_proxy("socks5://user:pass@127.0.0.1:1080")
+    assert result == ("socks5", "127.0.0.1", 1080, "user", "pass"), (
+        f"credentials dropped: {result}"
+    )
+    # proxy بدون credentials → تاپل ۳‌عضوی
+    result2 = _to_telethon_proxy("socks5://127.0.0.1:1080")
+    assert result2 == ("socks5", "127.0.0.1", 1080), f"plain proxy wrong: {result2}"
+    # URL-encoded credentials باید decode شوند
+    result3 = _to_telethon_proxy("socks5://us%40er:p%40ss@127.0.0.1:1080")
+    assert result3[3] == "us@er" and result3[4] == "p@ss", f"encoded creds wrong: {result3}"
+
+
 if __name__ == "__main__":
     print("=== Sales Hub Messaging — Smoke Test ===\n")
     test("normalize_phone (Persian/Arabic/landline)", test_normalize_phone)
@@ -809,4 +936,11 @@ if __name__ == "__main__":
     test("webhook _welcome_idempotency_key stable + deterministic", test_welcome_idempotency_key_stable)
     test("bale body-level 5xx/408 UnknownSendError (no auto-retry)", test_bale_body_error_unknown)
     test("safir _send_message warns on missing idempotency_key", test_safir_warns_no_idem_key)
+    # ---- round-6: 12-micro-agent bug-hunt fixes ----
+    test("eitaa strict ok check (reject 'false'/'0')", test_eitaa_strict_ok_check)
+    test("http_base _idempotent flag (5xx→Unknown for non-idempotent)", test_http_base_idempotent_flag)
+    test("rate_limit Redis wall-clock + _sha reset", test_rate_limit_redis_wallclock_and_sha_reset)
+    test("security decrypt fail-closed on ciphertext", test_security_decrypt_failclosed_ciphertext)
+    test("/metrics admin-only (403 for tenant key)", test_metrics_admin_only)
+    test("telegram_user proxy preserves credentials", test_telegram_user_proxy_with_credentials)
     print("\n=== ALL TESTS PASSED ===")

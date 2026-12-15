@@ -71,6 +71,11 @@ async def _cmd_crm_sync_worker(args: argparse.Namespace) -> None:
     from sales_hub_messaging.tenancy.crm import TenantCrmResolver
 
     settings = Settings()
+    # ⭐ رفع باگ: برخلاف send-worker و campaign، این دستور security.init را
+    # فراخوانی نمی‌کرد. در حالت --multi-tenant، TenantCrmResolver.get →
+    # store.get_crm_config → security.decrypt(username/password) با _fernet=None
+    # ciphertext خام برمی‌گرداند → احراز هویت CRM همهٔ مستأجران شکست می‌خورد.
+    security.init(settings.security.master_key)
     pool = await db_mod.create_pool(settings.database.url)
     gateway = (
         PayamgostarCrmGateway(settings.crm)
@@ -111,16 +116,22 @@ async def _cmd_reaper(_args: argparse.Namespace) -> None:
     pool = await db_mod.create_pool(settings.database.url)
     try:
         while True:
-            result = await sweep(
-                pool,
-                settings.worker.sending_lease_s,
-                write_back_enabled=settings.crm.write_back_enabled,
-            )
-            stuck_crm = await sweep_crm_sync(pool, settings.worker.sending_lease_s)
-            if stuck_crm:
-                result["crm_stuck"] = stuck_crm
-            if result["unknown"] or result["cancelled"] or stuck_crm:
-                print(json.dumps(result, ensure_ascii=False))
+            # ⭐ رفع باگ: نسخهٔ قبلی فقط KeyboardInterrupt را می‌گرفت؛ هر خطای
+            # گذرا (قطعی DB، connection drop) reaper را برای همیشه می‌کشت و
+            # آیتم‌های گیر‌کرده دیگر reap نمی‌شدند. حالا خطا لاگ و ادامه.
+            try:
+                result = await sweep(
+                    pool,
+                    settings.worker.sending_lease_s,
+                    write_back_enabled=settings.crm.write_back_enabled,
+                )
+                stuck_crm = await sweep_crm_sync(pool, settings.worker.sending_lease_s)
+                if stuck_crm:
+                    result["crm_stuck"] = stuck_crm
+                if result["unknown"] or result["cancelled"] or stuck_crm:
+                    print(json.dumps(result, ensure_ascii=False))
+            except Exception:
+                logger.exception("reaper: یک چرخه ناموفق بود؛ ادامه می‌دهیم")
             await asyncio.sleep(30)
     except KeyboardInterrupt:
         pass
