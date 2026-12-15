@@ -21,6 +21,7 @@ ref_code دارد یا تطبیق دستی) انجام می‌شود.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import secrets
 from typing import Any
@@ -128,6 +129,27 @@ def build_webhook_router(pool: Any, settings: Settings) -> APIRouter:
         if not text.startswith("/start"):
             return {"ok": True, "ignored": "not_start"}
 
+        # ⭐ dedup تحویل تکراری وب‌هوک: تلگرام/بله در صورت تأخیر پاسخ 200، همان
+        # Update را تا ~۳ بار دوباره تحویل می‌دهند. بدون این گارد، هر /start تا
+        # ۳ پیام خوش‌آمد (billable) می‌فرستاد = «هر پیام ۳ اعتبار». اولین تحویل
+        # پردازش می‌شود؛ بقیه 200 فوری می‌گیرند و هیچ ساید‌افکتی (ارسال/consent)
+        # رخ نمی‌دهد.
+        update_key = _extract_update_id(update, chat_id)
+        if update_key is not None:
+            try:
+                is_new = await outbox.seen_inbound_update(
+                    pool, tenant_id, platform, update_key
+                )
+            except Exception:
+                logger.warning("webhook: dedup check ناموفق — ادامه بدون dedup", exc_info=True)
+                is_new = True
+            if not is_new:
+                logger.info(
+                    "webhook duplicate update tenant=%s platform=%s key=%s — skipped",
+                    tenant_id[:8], platform, update_key,
+                )
+                return {"ok": True, "duplicate": True}
+
         ref_code = _extract_ref_code(text)
         try:
             bound = await _bind_start(pool, tenant_id, channel, chat_id, ref_code)
@@ -137,7 +159,12 @@ def build_webhook_router(pool: Any, settings: Settings) -> APIRouter:
                 tenant_id[:8], chat_id, ref_code or "-", exc_info=True,
             )
             bound = False
-        await _send_welcome(pool, settings, tenant_id, channel, chat_id, bound)
+        # ⭐ welcome در پس‌زمینه: 200 فوری برمی‌گردد تا پلتفرم Update را دوباره
+        # تحویل ندهد (اولین علت triple-send). best-effort — خطا یا از‌دست‌رفتن در
+        # shutdown فقط پیام خوش‌آمد را می‌گیرد (کاربر می‌تواند دوباره /start بزند).
+        asyncio.create_task(
+            _send_welcome(pool, settings, tenant_id, channel, chat_id, bound)
+        )
         logger.info(
             "webhook start tenant=%s platform=%s ref=%s bound=%s",
             tenant_id[:8],
@@ -193,6 +220,27 @@ def _extract_chat_and_text(update: dict[str, Any]) -> tuple[str | None, str | No
     if chat_id is None:
         return None, None
     return str(chat_id), text if isinstance(text, str) else None
+
+
+def _extract_update_id(update: dict[str, Any], chat_id: str | None) -> str | None:
+    """⭐ استخراج کلید یکتای Update برای dedup تحویل تکراری.
+
+    ترتیب:
+      1) ``update_id`` در سطح ریشه (تلگرام/بله Bot API).
+      2) fallback از (chat_id, message_id, date) وقتی update_id غایب است
+         (برخی نوع‌های Update/پلتفرم‌ها).
+      3) ``None`` اگر هیچ کلیدی ساخته نشد → dedup خاموش (بسیار نادر).
+    """
+    uid = update.get("update_id")
+    if uid is not None:
+        return f"u:{uid}"
+    message = update.get("message") or update.get("edited_message") or {}
+    if isinstance(message, dict) and chat_id is not None:
+        msg_id = message.get("message_id")
+        date = message.get("date")
+        if msg_id is not None:
+            return f"m:{chat_id}:{msg_id}:{date}"
+    return None
 
 
 def _extract_ref_code(text: str) -> str | None:

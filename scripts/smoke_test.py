@@ -564,6 +564,32 @@ def test_metrics_endpoint_and_counters() -> None:
     assert "text/plain" in ctype
 
 
+def test_inbound_update_id_extraction() -> None:
+    """⭐ _extract_update_id: کلید dedup از update_id ریشه یا fallback پیام."""
+    from sales_hub_messaging.api.webhooks import _extract_update_id
+
+    # ۱) update_id در ریشه (تلگرام/بله Bot API)
+    assert _extract_update_id({"update_id": 12345, "message": {}}, "1") == "u:12345"
+    # ۲) fallback از (chat_id, message_id, date) وقتی update_id غایب است
+    upd = {"message": {"message_id": 99, "date": 1700000000, "chat": {"id": 7}}}
+    assert _extract_update_id(upd, "7") == "m:7:99:1700000000"
+    # ۳) هیچ کلیدی ساخته نشد → None (dedup خاموش)
+    assert _extract_update_id({}, None) is None
+    assert _extract_update_id({"message": {}}, "1") is None
+
+
+def test_seen_inbound_update_sql_shape() -> None:
+    """⭐ seen_inbound_update: INSERT ... ON CONFLICT اتمیک برای dedup تحویل تکراری."""
+    import inspect
+    from sales_hub_messaging.sending import outbox
+
+    src = inspect.getsource(outbox.seen_inbound_update)
+    assert "inbound_update_log" in src, "must insert into inbound_update_log"
+    assert "ON CONFLICT" in src, "must dedup via ON CONFLICT"
+    assert "DO NOTHING" in src, "must be idempotent (DO NOTHING)"
+    assert "RETURNING id" in src, "must return id to distinguish new vs seen"
+
+
 if __name__ == "__main__":
     print("=== Sales Hub Messaging — Smoke Test ===\n")
     test("normalize_phone (Persian/Arabic/landline)", test_normalize_phone)
@@ -598,4 +624,7 @@ if __name__ == "__main__":
     test("rate limiter factory (in-process + redis fallback)", test_rate_limiter_factory_inprocess)
     test("REST note dedup marker detection", test_rest_note_dedup_marker)
     test("metrics endpoint + prometheus exposition", test_metrics_endpoint_and_counters)
+    # ---- round-4: triple-billing fix (webhook update_id dedup) ----
+    test("inbound update_id extraction (root + fallback)", test_inbound_update_id_extraction)
+    test("seen_inbound_update atomic ON CONFLICT shape", test_seen_inbound_update_sql_shape)
     print("\n=== ALL TESTS PASSED ===")

@@ -108,6 +108,35 @@ async def register_contact(
         return row["id"]
 
 
+async def seen_inbound_update(
+    pool: asyncpg.Pool, tenant_id: str, platform: str, update_id: str
+) -> bool:
+    """⭐ دفع تحویل تکراری وب‌هوک — اتمیک با ON CONFLICT.
+
+    تلگرام/بله در صورت تأخیر پاسخ 200، همان Update را تا ~۳ بار دوباره
+    تحویل می‌دهند. این تابع اولین تحویل را INSERT می‌کند (و True برمی‌گرداند =
+    «جدید، پردازش کن»)؛ تحویل‌های بعدی به UNIQUE(tenant_id, platform, update_id)
+    می‌خورند و False برمی‌گردانند (=«تکراری، رد کن»). ``False`` یعنی «دیده‌شده».
+
+    بازگشت:
+      * True  → این update_id را قبلاً ندیده‌ایم → پردازش کن.
+      * False → قبلاً ثبت شده → رد کن (200 فوری، بدون ساید‌افکت).
+    """
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            INSERT INTO inbound_update_log (tenant_id, platform, update_id)
+            VALUES ($1, $2, $3)
+            ON CONFLICT (tenant_id, platform, update_id) DO NOTHING
+            RETURNING id
+            """,
+            tenant_id,
+            platform,
+            update_id,
+        )
+    return row is not None
+
+
 async def record_consent(
     pool: asyncpg.Pool, contact_id: str, event: ConsentEventType, source: str | None = None
 ) -> None:
