@@ -342,16 +342,34 @@ def _to_bale_error(exc: _HttpError) -> Exception:
     error_code = body.get("error_code") or exc.status_code
     description = str(body.get("description", ""))[:300]
     if error_code == 429:
+        # 429 Rate Limit: بله قبل از enqueue رد می‌کند → retry ایمن است.
         return TransientSendError(
             "bale_rate_limited", description, retry_after_s=_retry_after(body), detail=exc.detail
         )
     if error_code == 408:
-        # 408 Request Timeout: موقت (سرور شلوغ/شبکه) — نه قطعی.
-        return TransientSendError(f"bale_{error_code}", description, detail=exc.detail)
+        # ⭐ 408 Request Timeout → UnknownSendError (نه Transient).
+        # Bale Bot API هیچ idempotency server-side ندارد. 408 یعنی «درخواست به
+        # سرور رسید ولی پاسخ بازنگشت» — ممکن است پیام enqueue شده باشد و اعتبار
+        # مصرف شده باشد. retry خودکار = دوبل/تریپل ارسال.
+        # FR-032: APIهای بدون idempotency باید در صورت ambiguity به‌جای retry
+        # UNKNOWN برمی‌گرداند تا reconcile انسانی رخ دهد.
+        return UnknownSendError(
+            f"bale_{error_code}",
+            f"408 timeout بله (ممکن است پیام ارسال شده باشد؛ reconcile لازم): {description}",
+            detail=exc.detail,
+        )
     if isinstance(error_code, int) and error_code >= 500:
-        # خطای سرور بله (InternalServerError و ۵xxهای مشابه) موقت است؛
-        # کلاس‌بندی قبلی این شاخه به‌عنوان Permanent بود (باگ).
-        return TransientSendError(f"bale_{error_code}", description, detail=exc.detail)
+        # ⭐ 5xx → UnknownSendError (نه Transient).
+        # Bale Bot API idempotency ندارد؛ 5xx ممکن است پس از enqueue+bill رخ دهد
+        # (مثلاً خطای لاگ‌نویسی بعد از تحویل). retry خودکار = هر تلاش یک اعتبار.
+        # کلاس‌بندی قبلی Permanent بود (باگ)؛ نسخهٔ میانی آن را Transient کرد
+        # (باگِ بدتر — triple-billing). اکنون UnknownSendError: نه retry خودکار،
+        # نه Permanent نادرست؛ reconciliation انسانی لازم است.
+        return UnknownSendError(
+            f"bale_{error_code}",
+            f"5xx سرور بله (ممکن است پیام ارسال شده باشد؛ reconcile لازم): {description}",
+            detail=exc.detail,
+        )
     return PermanentSendError(f"bale_{error_code}", description, detail=exc.detail)
 
 
@@ -367,7 +385,12 @@ def _retry_after(body: dict) -> int | None:
 
 
 def _body_error(body: dict) -> Exception:
-    """رفع باگ: body-level 429/5xx باید retry شود، نه Permanent."""
+    """نگاشت خطای سطح‌بدنه بله (ok:false با error_code).
+
+    ⭐ رفع triple-billing: 5xx/408 در بدنه هم مثل سطح HTTP باید UNKNOWN باشند
+    (نه Transient) چون Bale Bot API idempotency server-side ندارد و 5xx ممکن
+    است پس از enqueue+bill رخ دهد. 429 همچنان Transient (pre-bill rate-limit).
+    """
     error_code = body.get("error_code") or "unknown"
     description = str(body.get("description", ""))[:300]
     if error_code == 429:
@@ -375,9 +398,17 @@ def _body_error(body: dict) -> Exception:
             "bale_rate_limited", description,
             retry_after_s=_retry_after(body), detail={"body": _strip_chat(body)},
         )
+    if error_code == 408:
+        return UnknownSendError(
+            f"bale_{error_code}",
+            f"408 timeout بله (ممکن است پیام ارسال شده باشد؛ reconcile لازم): {description}",
+            detail={"body": _strip_chat(body)},
+        )
     if isinstance(error_code, int) and error_code >= 500:
-        return TransientSendError(
-            f"bale_{error_code}", description, detail={"body": _strip_chat(body)},
+        return UnknownSendError(
+            f"bale_{error_code}",
+            f"5xx سرور بله (ممکن است پیام ارسال شده باشد؛ reconcile لازم): {description}",
+            detail={"body": _strip_chat(body)},
         )
     return PermanentSendError(f"bale_{error_code}", description, detail={"body": _strip_chat(body)})
 

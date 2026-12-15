@@ -134,15 +134,35 @@ def build_webhook_router(pool: Any, settings: Settings) -> APIRouter:
         # ۳ پیام خوش‌آمد (billable) می‌فرستاد = «هر پیام ۳ اعتبار». اولین تحویل
         # پردازش می‌شود؛ بقیه 200 فوری می‌گیرند و هیچ ساید‌افکتی (ارسال/consent)
         # رخ نمی‌دهد.
+        #
+        # ⚠️ رفع باگ triple-send نسخهٔ قبلی:
+        #   ۱) در نسخهٔ قبلی، اگر seen_inbound_update استثنا می‌داد، شرط
+        #      «except Exception: is_new = True»، Update را تازه می‌پنداشت و
+        #      باز هم welcome زمان‌بندی می‌کرد. با سه تحویل تکراریِ تلگرام در
+        #      زمان قطعی DB → سه welcome → سه اعتبار. اکنون fail-CLOSED: در
+        #      صورت خطای DB، 200 بدون ساید‌افکت برمی‌گردد تا تحویل بعدی آن را
+        #      پردازش کند (نه این تحویل).
+        #   ۲) وقتی update_key None بود (ساختار نادر Update)، dedup کاملاً
+        #      خاموش می‌شد. اکنون کلید fallback از (tenant, platform, chat_id,
+        #      text_hash, date) ساخته می‌شود تا dedup هرگز کاملاً خاموش نگردد.
         update_key = _extract_update_id(update, chat_id)
+        if update_key is None:
+            update_key = _fallback_update_key(tenant_id, platform, chat_id, text, update)
         if update_key is not None:
             try:
                 is_new = await outbox.seen_inbound_update(
                     pool, tenant_id, platform, update_key
                 )
             except Exception:
-                logger.warning("webhook: dedup check ناموفق — ادامه بدون dedup", exc_info=True)
-                is_new = True
+                # ⭐ FAIL-CLOSED: در نسخهٔ قبلی is_new=True بود → triple-send.
+                # اکنون بدون ساید‌افکت 200 برمی‌گردانیم تا تحویل بعدی (با DB
+                # سالم) dedup درست بزند. این تنها مسیر قطعی triple-send بود.
+                logger.warning(
+                    "webhook: dedup check ناموفق — fail-closed (no welcome) "
+                    "tenant=%s platform=%s key=%s",
+                    tenant_id[:8], platform, update_key, exc_info=True,
+                )
+                return {"ok": True, "dedup_error": True}
             if not is_new:
                 logger.info(
                     "webhook duplicate update tenant=%s platform=%s key=%s — skipped",
@@ -162,8 +182,17 @@ def build_webhook_router(pool: Any, settings: Settings) -> APIRouter:
         # ⭐ welcome در پس‌زمینه: 200 فوری برمی‌گردد تا پلتفرم Update را دوباره
         # تحویل ندهد (اولین علت triple-send). best-effort — خطا یا از‌دست‌رفتن در
         # shutdown فقط پیام خوش‌آمد را می‌گیرد (کاربر می‌تواند دوباره /start بزند).
+        #
+        # ⚠️ رفع باگ triple-send نسخهٔ قبلی: کلید idempotency پایدار به
+        # _send_welcome پاس می‌دهیم تا Bale Safir بتواند با request_id تکرارها
+        # را dedup کند؛ حتی اگر سه تسک پس‌زمینه ساخته شوند (در شرایط رقابتی
+        # نادر)، فقط یک پیام billable می‌رود.
+        welcome_key = _welcome_idempotency_key(tenant_id, channel, chat_id, update_key)
         asyncio.create_task(
-            _send_welcome(pool, settings, tenant_id, channel, chat_id, bound)
+            _send_welcome(
+                pool, settings, tenant_id, channel, chat_id, bound,
+                idempotency_key=welcome_key,
+            )
         )
         logger.info(
             "webhook start tenant=%s platform=%s ref=%s bound=%s",
@@ -316,16 +345,79 @@ async def _send_welcome(
     channel: Channel,
     chat_id: str,
     bound: bool,
+    *,
+    idempotency_key: str | None = None,
 ) -> None:
-    """پیام خوش‌آمد best-effort — خطای ارسال هرگز پاسخ وب‌هوک را نمی‌شکند."""
+    """پیام خوش‌آمد best-effort — خطای ارسال هرگز پاسخ وب‌هوک را نمی‌شکند.
+
+    ⭐ کلید idempotency پایدار دریافت می‌شود تا Bale Safir با همان
+    ``request_id`` تکرارها را dedup کند. این لایهٔ دفاعی دوم است (لایهٔ اول:
+    dedup در سطح وب‌هوک با ``seen_inbound_update``). حتی اگر چند تسک
+    پس‌زمینه ساخته شوند (در شرایط نادر)، فقط یک پیام billable می‌رود.
+    """
     from sales_hub_messaging.tenancy.adapters import build_adapter
 
     try:
         config = await store.get_connection_config(pool, tenant_id, channel)
         adapter = build_adapter(channel, config or {}, settings)
         try:
-            await adapter.send_text(chat_id, WELCOME_BOUND if bound else WELCOME_PLAIN)
+            await adapter.send_text(
+                chat_id,
+                WELCOME_BOUND if bound else WELCOME_PLAIN,
+                idempotency_key=idempotency_key,
+            )
         finally:
             await adapter.close()
     except Exception:
         logger.warning("ارسال پیام خوش‌آمد ناموفق بود (chat_id=%s)", chat_id, exc_info=True)
+
+
+def _fallback_update_key(
+    tenant_id: str,
+    platform: str,
+    chat_id: str | None,
+    text: str | None,
+    update: dict[str, Any],
+) -> str | None:
+    """⭐ ساخت کلید dedup fallback وقتی ``_extract_update_id`` هیچ کلیدی نساخت.
+
+    در پلتفرم/نوع‌های نادر Update که ``update_id`` و ``message_id`` هر دو
+    غایب‌اند، نسخهٔ قبلی dedup را کاملاً خاموش می‌کرد → triple-send محتمل.
+    اکنون از (tenant, platform, chat_id, hash(text), date) یک کلید پایدار
+    می‌سازیم تا چند تحویل تکراری همان /start در پنجرهٔ کوتاه هم‌کلید باشند.
+
+    اگر هیچ فیلدی برای ساخت کلید در دسترس نباشد (مثلاً chat_id هم None)،
+    ``None`` برمی‌گرداند تا رفتار قدیمی حفظ شود (به‌جای ساخت کلید تصادفی).
+    """
+    import hashlib
+
+    if not chat_id:
+        return None
+    message = update.get("message") or update.get("edited_message") or {}
+    if not isinstance(message, dict):
+        message = {}
+    date = message.get("date") or ""
+    text_for_hash = (text or "").strip()
+    h = hashlib.sha1(text_for_hash.encode("utf-8")).hexdigest()[:16]
+    return f"f:{tenant_id[:8]}:{platform}:{chat_id}:{h}:{date}"
+
+
+def _welcome_idempotency_key(
+    tenant_id: str,
+    channel: Channel,
+    chat_id: str,
+    update_key: str | None,
+) -> str:
+    """⭐ کلید idempotency پایدار برای پیام خوش‌آمد.
+
+    از (tenant, channel, chat_id, update_key) ساخته می‌شود تا:
+      * Bale Safir بتواند با همان ``request_id`` تکرارها را dedup کند.
+      * حتی اگر سه تسک پس‌زمینه ساخته شوند (در شرایط نادر)، فقط یک پیام
+        billable به Bale Safir برود.
+
+    برای Bale Bot API (که idempotency server-side ندارد) این کلید اثر
+    مستقیمی ندارد ولی intent را مستند می‌کند و در صورت افزودن آداپتور جدید
+    با idempotency، فعال می‌شود.
+    """
+    safe_key = (update_key or "noid").replace(":", "_")
+    return f"welcome:{tenant_id[:12]}:{channel.value}:{chat_id}:{safe_key}"

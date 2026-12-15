@@ -256,7 +256,25 @@ class BaleSafirAdapter(MessagingAdapter, BaseHttpAdapter):
         }
         # ⭐ طبق مستند رسمی سفیر: تکرار همان request_id پیام تکراری نمی‌سازد
         # → retry خطای موقتِ این آداپتور ذاتاً ایمن است.
-        body["request_id"] = idempotency_key or str(uuid4())
+        #
+        # ⚠️ رفع triple-billing: در نسخهٔ قبلی، وقتی idempotency_key=None بود،
+        # یک UUID تصادفی ساخته می‌شد. این یعنی هر تلاش (مثلاً ۳ retry) یک
+        # request_id جدید داشت و سفیر هر بار یک پیام جدید bill می‌کرد = ۳ اعتبار.
+        # اکنون وقتی کلید غایب است:
+        #   * هشدار شدید لاگ می‌شود (با کد فراخوانی) تا باگ caller آشکار شود.
+        #   * همچنان UUID fallback می‌سازیم (بهتر از کرش)، ولی این یک باگ
+        #     پنهان است که باید برطرف شود. probe-only paths مجاز هستند.
+        if idempotency_key:
+            request_id = idempotency_key
+        else:
+            logger.warning(
+                "safir send_message بدون idempotency_key — fallback به UUID. "
+                "این یک باگ caller است: هر retry یک اعتبار جدید سفیر مصرف می‌کند. "
+                "phone=%s bot_id=%s",
+                phone, self._bot_id,
+            )
+            request_id = str(uuid4())
+        body["request_id"] = request_id
         try:
             response = await self._post("api/v3/send_message", json=body)
         except _HttpError as exc:

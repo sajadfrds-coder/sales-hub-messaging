@@ -61,16 +61,26 @@ def test_extract_ref_code() -> None:
 
 def test_to_bale_error() -> None:
     from sales_hub_messaging.adapters.bale import _HttpError, _to_bale_error
-    from sales_hub_messaging.domain.ports import PermanentSendError, TransientSendError
+    from sales_hub_messaging.domain.ports import (
+        PermanentSendError,
+        TransientSendError,
+        UnknownSendError,
+    )
 
     err = _to_bale_error(_HttpError(429, {"error_code": 429, "description": "rate"}))
     assert isinstance(err, TransientSendError), f"429 should be transient, got {type(err)}"
 
+    # ⭐ رفع triple-billing: Bale Bot API idempotency ندارد → 408/5xx باید
+    # UnknownSendError باشند (نه Transient) تا retry خودکار دوبل/تریپل نفرستد.
     err = _to_bale_error(_HttpError(408, {"error_code": 408, "description": "timeout"}))
-    assert isinstance(err, TransientSendError), f"408 should be transient, got {type(err)}"
+    assert isinstance(err, UnknownSendError), (
+        f"408 should be UnknownSendError (Bale has no idempotency), got {type(err)}"
+    )
 
     err = _to_bale_error(_HttpError(500, {"error_code": 500, "description": "server"}))
-    assert isinstance(err, TransientSendError), "500 should be transient"
+    assert isinstance(err, UnknownSendError), (
+        "500 should be UnknownSendError (Bale may have already enqueued/billed)"
+    )
 
     err = _to_bale_error(_HttpError(400, {"error_code": 400, "description": "bad"}))
     assert isinstance(err, PermanentSendError), "400 should be permanent"
@@ -590,11 +600,177 @@ def test_seen_inbound_update_sql_shape() -> None:
     assert "RETURNING id" in src, "must return id to distinguish new vs seen"
 
 
+def test_webhook_dedup_fail_closed() -> None:
+    """⭐ رفع triple-send: در صورت خطای DB در seen_inbound_update، نسخهٔ قبلی
+    ``is_new = True`` می‌کرد و welcome باز هم زمان‌بندی می‌شد. اکنون fail-closed:
+    هیچ ساید‌افکتی نباید رخ دهد. این تست با inspect سورس، absence مسیر
+    ``is_new = True`` در except را تأیید می‌کند (در کد، نه در کامنت).
+    """
+    import inspect
+    import re as _re
+    from sales_hub_messaging.api import webhooks
+
+    full_src = inspect.getsource(webhooks)
+    # حذف خطوط کامنت (شروع با #) تا فقط کد واقعی بررسی شود — کامنت‌های توضیح
+    # باگ قدیمی نباید تست را fail کنند.
+    code_lines = []
+    for line in full_src.splitlines():
+        stripped = line.lstrip()
+        if stripped.startswith("#"):
+            continue
+        # حذف inline comments: هر چیزی بعد از # (با احتیاط برای # داخل رشته)
+        # روش ساده: فقط خطوطی که با # شروع می‌شوند را رد می‌کنیم؛ inline را نگه می‌داریم.
+        code_lines.append(line)
+    code_only = "\n".join(code_lines)
+    assert "is_new = True" not in code_only, (
+        "fail-closed violation: 'is_new = True' fallback found in webhooks.py code — "
+        "this was the ROOT CAUSE of triple-send (DB blip → 3 welcome tasks → 3 credits)"
+    )
+    assert "dedup_error" in code_only, (
+        "fail-closed return value 'dedup_error' missing — webhook must signal "
+        "to platform that update should be re-delivered without scheduling welcome"
+    )
+
+
+def test_webhook_fallback_update_key() -> None:
+    """⭐ وقتی _extract_update_id هیچ کلیدی برنمی‌گرداند، _fallback_update_key
+    باید یک کلید پایدار از (tenant, platform, chat_id, hash(text), date) بسازد
+    تا dedup هرگز کاملاً خاموش نگردد.
+    """
+    from sales_hub_messaging.api.webhooks import _fallback_update_key
+
+    # ورودی ناقص (هیچ update_id و message_id) — باید fallback بسازد
+    update = {"message": {"date": 1700000000, "chat": {"id": 7}}}
+    key = _fallback_update_key("T1", "bale", "7", "/start SH-AAA", update)
+    assert key is not None, "must synthesize fallback key"
+    assert key.startswith("f:"), f"fallback key must start with 'f:' prefix, got {key}"
+
+    # کلید برای همان ورودی باید پایدار (deterministic) باشد
+    key2 = _fallback_update_key("T1", "bale", "7", "/start SH-AAA", update)
+    assert key == key2, "fallback key must be deterministic for same input"
+
+    # تغییر متن → کلید متفاوت (نه کلی fallback یکسان)
+    key3 = _fallback_update_key("T1", "bale", "7", "/start SH-BBB", update)
+    assert key != key3, "different text must produce different fallback key"
+
+    # وقتی chat_id هم None باشد → None (بدون fallback ساختگی)
+    assert _fallback_update_key("T1", "bale", None, "/start", {}) is None
+
+
+def test_welcome_idempotency_key_stable() -> None:
+    """⭐ _welcome_idempotency_key باید برای همان (tenant, channel, chat_id,
+    update_key) یک کلید پایدار بسازد تا Bale Safir بتواند با همان
+    request_id تکرارها را dedup کند.
+    """
+    from sales_hub_messaging.api.webhooks import _welcome_idempotency_key
+    from sales_hub_messaging.domain.enums import Channel
+
+    k1 = _welcome_idempotency_key("T1", Channel.BALE, "12345", "u:99")
+    k2 = _welcome_idempotency_key("T1", Channel.BALE, "12345", "u:99")
+    assert k1 == k2, "must be deterministic"
+    assert k1.startswith("welcome:"), f"must start with 'welcome:', got {k1}"
+    assert "bale" in k1 and "12345" in k1 and "u_99" in k1, (
+        f"key must encode channel/chat_id/update_key, got {k1}"
+    )
+
+    # update_key=None نباید کلید را خراب کند
+    k3 = _welcome_idempotency_key("T1", Channel.BALE, "12345", None)
+    assert "noid" in k3, "None update_key should be encoded as 'noid'"
+
+    # tenant متفاوت → کلید متفاوت (نه یکسان)
+    k4 = _welcome_idempotency_key("T2", Channel.BALE, "12345", "u:99")
+    assert k1 != k4, "different tenant must produce different key"
+
+
+def test_bale_body_error_unknown() -> None:
+    """⭐ رفع triple-billing: _body_error هم مثل _to_bale_error باید برای 5xx/408
+    UnknownSendError برگرداند (نه Transient). body-level error در پاسخ ok:false
+    بله هم رخ می‌دهد و همان منطق idempotony اعمال می‌شود.
+    """
+    from sales_hub_messaging.adapters.bale import _body_error
+    from sales_hub_messaging.domain.ports import (
+        PermanentSendError,
+        TransientSendError,
+        UnknownSendError,
+    )
+
+    err = _body_error({"error_code": 429, "description": "rate"})
+    assert isinstance(err, TransientSendError), "429 should still be transient (pre-bill)"
+
+    err = _body_error({"error_code": 408, "description": "timeout"})
+    assert isinstance(err, UnknownSendError), (
+        f"408 body error should be UnknownSendError, got {type(err).__name__}"
+    )
+
+    err = _body_error({"error_code": 500, "description": "server"})
+    assert isinstance(err, UnknownSendError), (
+        f"500 body error should be UnknownSendError, got {type(err).__name__}"
+    )
+
+    err = _body_error({"error_code": 400, "description": "bad"})
+    assert isinstance(err, PermanentSendError), "400 should be permanent"
+
+
+def test_safir_warns_no_idem_key() -> None:
+    """⭐ BaleSafirAdapter._send_message وقتی idempotency_key=None است باید
+    هشدار لاگ کند (نه silent UUID fallback). این تست با monkeypatch logger
+    بررسی می‌کند که warning لاگ شده و request_id همچنان set می‌شود.
+    """
+    import logging
+    from sales_hub_messaging.adapters.bale_safir import BaleSafirAdapter
+    from sales_hub_messaging.config import BaleSafirSettings
+
+    # ساخت adapter با تنظیمات minimal (بدون اتصال واقعی)
+    settings = BaleSafirSettings(
+        access_key="test-key",
+        bot_id=12345,
+        base_url="https://example.test/",
+    )
+    adapter = BaleSafirAdapter(settings)
+    try:
+        # capture logger warnings
+        captured: list[str] = []
+        handler = logging.Handler()
+        handler.emit = lambda record: captured.append(record.getMessage())
+        adapter_logger = logging.getLogger("sales_hub_messaging.adapters.bale_safir")
+        adapter_logger.addHandler(handler)
+        prev_level = adapter_logger.level
+        adapter_logger.setLevel(logging.WARNING)
+
+        # monkeypatch _post تا واقعاً HTTP نزند
+        async def fake_post(*args, **kwargs):
+            return {"message_id": "M1"}
+        adapter._post = fake_post  # type: ignore[assignment]
+
+        import asyncio
+        # وقتی idempotency_key=None → هشدار باید لاگ شود
+        asyncio.run(adapter.send_text("989121234567", "hello", idempotency_key=None))
+        assert any("idempotency_key" in m for m in captured), (
+            "warning must be logged when idempotency_key is None"
+        )
+
+        # وقتی idempotency_key داده شده → هیچ هشداری نباید باشد
+        captured.clear()
+        asyncio.run(adapter.send_text("989121234567", "hello", idempotency_key="stable-key"))
+        assert not any("idempotency_key" in m for m in captured), (
+            "no warning should fire when idempotency_key is provided"
+        )
+
+        adapter_logger.removeHandler(handler)
+        adapter_logger.setLevel(prev_level)
+    finally:
+        import asyncio
+        try:
+            asyncio.run(adapter.close())
+        except Exception:
+            pass
+
+
 if __name__ == "__main__":
     print("=== Sales Hub Messaging — Smoke Test ===\n")
     test("normalize_phone (Persian/Arabic/landline)", test_normalize_phone)
     test("_extract_ref_code (/start@bot ref_code)", test_extract_ref_code)
-    test("_to_bale_error (429/408/500 transient, 400 permanent)", test_to_bale_error)
+    test("_to_bale_error (429 transient; 408/500 Unknown; 400 permanent)", test_to_bale_error)
     test("_error_to_send_error (empty/string/non-int/17/20)", test_safir_error_data)
     test("_looks_like_html", test_looks_like_html)
     test("build_start_link (bale/safir/telegram/@strip)", test_start_link)
@@ -627,4 +803,10 @@ if __name__ == "__main__":
     # ---- round-4: triple-billing fix (webhook update_id dedup) ----
     test("inbound update_id extraction (root + fallback)", test_inbound_update_id_extraction)
     test("seen_inbound_update atomic ON CONFLICT shape", test_seen_inbound_update_sql_shape)
+    # ---- round-5: triple-send ROOT-CAUSE fix (10-micro-agent investigation) ----
+    test("webhook fail-closed on dedup DB error (no is_new=True)", test_webhook_dedup_fail_closed)
+    test("webhook _fallback_update_key synthesizes stable key", test_webhook_fallback_update_key)
+    test("webhook _welcome_idempotency_key stable + deterministic", test_welcome_idempotency_key_stable)
+    test("bale body-level 5xx/408 UnknownSendError (no auto-retry)", test_bale_body_error_unknown)
+    test("safir _send_message warns on missing idempotency_key", test_safir_warns_no_idem_key)
     print("\n=== ALL TESTS PASSED ===")
