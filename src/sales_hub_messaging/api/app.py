@@ -114,7 +114,7 @@ def build_app(settings: Settings | None = None) -> FastAPI:
                 "SHM_API__INTERNAL_TOKEN خالی است و SHM_API__ALLOW_NO_AUTH=true "
                 "نیست؛ همهٔ endpointهای محافظت‌شده 503 برمی‌گردند."
             )
-        app.state.pool = await db_mod.create_pool(settings.database.url)
+        app.state.pool = await db_mod.create_pool(settings.database)
         # ⭐ rate limiter وب‌هوک: در-فرایندی (پیش‌فرض) یا Redis توزیع‌شده اگر
         # SHM_API__RATE_LIMIT_REDIS_URL تنظیم شده باشد. receive از app.state می‌خواند.
         from sales_hub_messaging.rate_limit import build_rate_limiter

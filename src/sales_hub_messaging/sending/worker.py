@@ -304,6 +304,19 @@ class SendWorker:
             await self._record(item, started, t0, "FAILED", exc, result=None)
             logger.error("تلاش‌ها تمام شد ref=%s code=%s", item["ref_code"], exc.code)
             return
+        # ⭐ پرفورمنس/پایداری: روی FloodWait (429 با retry_after)، کل bucket
+        # (مستأجر، کانال) را تا پایان retry_after متوقف کن — نه فقط این آیتم.
+        # بدون این، بقیهٔ آیتم‌های همان اکانت هم‌زمان شلیک می‌شوند → طوفان 429
+        # → احتمال escalation/مسدودیت اکانت سمت provider. _pace این مهر زمانی
+        # را می‌بیند و توقف را اعمال می‌کند.
+        if exc.retry_after_s:
+            tenant_id = str(item["tenant_id"]) if "tenant_id" in item else ""
+            ch_key = (tenant_id, Channel(item["platform"]))
+            self._last_send[ch_key] = time.monotonic() + float(exc.retry_after_s)
+            logger.warning(
+                "account bucket paused tenant=%s channel=%s for %.1fs (429)",
+                tenant_id, item["platform"], float(exc.retry_after_s),
+            )
         await outbox.record_attempt(
             self._pool,
             sti_id=item["id"],

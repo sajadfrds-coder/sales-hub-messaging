@@ -86,6 +86,16 @@ class BaseHttpAdapter:
             ),
             headers={"User-Agent": "SalesHub-Messaging/0.1", **(default_headers or {})},
             follow_redirects=False,  # L6: API endpoints نباید redirect کنند
+            # ⭐ پرفورمنس: pool پیش‌فرض httpx (keepalive≈20) برای ترافیک broadcast
+            # کم است → بازگشای مداوم TCP/TLS و pool_timeout کاذب. حالا 256 اتصال
+            # هم‌زمان و 64 keepalive با HTTP/2 multiplex (بله/تلگرام HTTP/2 دارند)
+            # → ترافیک burst بدون افت TLS handshake.
+            limits=httpx.Limits(
+                max_connections=256,
+                max_keepalive_connections=64,
+                keepalive_expiry=30.0,
+            ),
+            http2=True,
         )
 
     async def close(self) -> None:

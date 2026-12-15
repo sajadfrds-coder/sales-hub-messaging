@@ -587,6 +587,77 @@ async def upsert_crm_contact(pool: asyncpg.Pool, tenant_id: str, contact: dict[s
     return bool(row["inserted"])
 
 
+async def upsert_crm_contacts_bulk(
+    pool: asyncpg.Pool, tenant_id: str, contacts: list[dict[str, Any]]
+) -> int:
+    """ثبت/به‌روزرسانی چند مخاطب در یک دستور (multi-row unnest) — idempotent.
+
+    ⭐ پرفورمنس: نسخهٔ یک‌به‌یک هر مخاطب را با ``pool.acquire()`` جدا می‌زد
+    (N+1) → ۲۰۰۰ مخاطب = ۲۰۰۰ checkout + ۲۰۰۰ دستور. این نسخه با ``unnest``
+    همه را در یک INSERT می‌ریزد → ۱ checkout + ۱ دستور به‌ازای هر صفحه.
+    مخاطبان بدون ``crm_person_id`` (کلید conflict ناقص) در Python فیلتر می‌شوند.
+    خروجی: تعداد ردیف‌های واقعاً upsert‌شده.
+    """
+    rows = [
+        (
+            (c.get("crm_person_id") or "").strip(),
+            (c.get("crm_identity_id") or "") or "",
+            c.get("display_name") or "",
+            c.get("first_name") or "",
+            c.get("last_name") or "",
+            c.get("nick_name") or "",
+            c.get("mobile_phone") or "",
+            c.get("phones_json") or "[]",
+            c.get("email") or "",
+            c.get("customer_number") or "",
+            c.get("crm_modify_date") or "",
+        )
+        for c in contacts
+        if (c.get("crm_person_id") or "").strip()
+    ]
+    if not rows:
+        return 0
+    # ستون به ستون unnest: هر فیلد یک آرایه با طول برابر.
+    cols = list(zip(*rows))  # 11 تاپل از طول N
+    async with pool.acquire() as conn:
+        result = await conn.execute(
+            """
+            INSERT INTO crm_contacts
+                (tenant_id, crm_person_id, crm_identity_id, display_name,
+                 first_name, last_name, nick_name, mobile_phone, phones_json,
+                 email, customer_number, crm_modify_date, last_synced_at)
+            SELECT $1, t.cpid, t.iid, t.dn, t.fn, t.ln, t.nn, t.mp, t.pj,
+                   t.em, t.cn, t.md, now()
+            FROM unnest(
+                $2::text[], $3::text[], $4::text[], $5::text[],
+                $6::text[], $7::text[], $8::text[], $9::text[],
+                $10::text[], $11::text[], $12::text[]
+            ) AS t(cpid, iid, dn, fn, ln, nn, mp, pj, em, cn, md)
+            ON CONFLICT (tenant_id, crm_person_id) DO UPDATE SET
+                crm_identity_id = EXCLUDED.crm_identity_id,
+                display_name = EXCLUDED.display_name,
+                first_name = EXCLUDED.first_name,
+                last_name = EXCLUDED.last_name,
+                nick_name = EXCLUDED.nick_name,
+                mobile_phone = EXCLUDED.mobile_phone,
+                phones_json = EXCLUDED.phones_json,
+                email = EXCLUDED.email,
+                customer_number = EXCLUDED.customer_number,
+                crm_modify_date = EXCLUDED.crm_modify_date,
+                last_synced_at = now()
+            """,
+            tenant_id,
+            list(cols[0]), list(cols[1]), list(cols[2]), list(cols[3]),
+            list(cols[4]), list(cols[5]), list(cols[6]), list(cols[7]),
+            list(cols[8]), list(cols[9]), list(cols[10]),
+        )
+        # asyncpg execute برمی‌گرداند "INSERT 0 N" که N تعداد ردیف‌های تحت‌تاثیر است.
+        try:
+            return int(result.split()[-1])
+        except (ValueError, IndexError):
+            return len(rows)
+
+
 async def list_crm_contacts(
     pool: asyncpg.Pool, tenant_id: str, *, q: str = "", limit: int = 50, offset: int = 0
 ) -> dict[str, Any]:

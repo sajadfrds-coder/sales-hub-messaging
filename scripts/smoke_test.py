@@ -893,6 +893,54 @@ def test_telegram_user_proxy_with_credentials() -> None:
     assert result3[3] == "us@er" and result3[4] == "p@ss", f"encoded creds wrong: {result3}"
 
 
+def test_perf_batch_size_and_pool_config() -> None:
+    """⭐ پرفورمنس: batch_size پیش‌فرض باید 50 (قبلاً 10) و pool قابل‌تنظیم باشد."""
+    from sales_hub_messaging.config import Settings
+
+    s = Settings()
+    assert s.worker.batch_size == 50, (
+        f"batch_size must default to 50 (was 10), got {s.worker.batch_size}"
+    )
+    assert s.database.pool_max >= 20, (
+        f"pool_max must be >=20 for concurrent gather, got {s.database.pool_max}"
+    )
+    assert s.database.command_timeout <= 30.0, "command_timeout should be short"
+    assert s.database.max_inactive_conn_lifetime > 0, "must reclaim idle conns"
+
+
+def test_crm_sync_gather_concurrency() -> None:
+    """⭐ پرفورمنس: CrmSyncWorker باید gather + semaphore داشته باشد (نه حلقهٔ سریال)."""
+    import inspect
+    from sales_hub_messaging.crm_sync.worker import CrmSyncWorker
+
+    src = inspect.getsource(CrmSyncWorker.run_forever)
+    assert "asyncio.gather" in src, "run_forever must use gather for parallel note writes"
+    proc_src = inspect.getsource(CrmSyncWorker._process)
+    assert "self._sem" in proc_src, "_process must be bounded by a concurrency semaphore"
+
+
+def test_httpx_pool_tuned() -> None:
+    """⭐ پرفورمنس: BaseHttpAdapter باید limits + http2 داشته باشد (نه pool پیش‌فرض)."""
+    import inspect
+    from sales_hub_messaging.adapters.http_base import BaseHttpAdapter
+
+    src = inspect.getsource(BaseHttpAdapter.__init__)
+    assert "httpx.Limits" in src, "must set explicit httpx.Limits (not defaults)"
+    assert "max_connections=256" in src, "max_connections must be 256 for bursts"
+    assert "http2=True" in src, "http2 must be enabled for multiplexing"
+
+
+def test_bulk_upsert_contacts() -> None:
+    """⭐ پرفورمنس: store.upsert_crm_contacts_bulk باید با unnest یک دستور باشد."""
+    import inspect
+    from sales_hub_messaging.tenancy import store
+
+    assert hasattr(store, "upsert_crm_contacts_bulk"), "bulk upsert function missing"
+    src = inspect.getsource(store.upsert_crm_contacts_bulk)
+    assert "unnest" in src, "bulk upsert must use unnest (single multi-row INSERT)"
+    assert "ON CONFLICT" in src, "bulk upsert must be idempotent"
+
+
 if __name__ == "__main__":
     print("=== Sales Hub Messaging — Smoke Test ===\n")
     test("normalize_phone (Persian/Arabic/landline)", test_normalize_phone)
@@ -943,4 +991,9 @@ if __name__ == "__main__":
     test("security decrypt fail-closed on ciphertext", test_security_decrypt_failclosed_ciphertext)
     test("/metrics admin-only (403 for tenant key)", test_metrics_admin_only)
     test("telegram_user proxy preserves credentials", test_telegram_user_proxy_with_credentials)
+    # ---- round-7: performance/throughput fixes (8 perf-agents) ----
+    test("perf: batch_size=50 + pool config", test_perf_batch_size_and_pool_config)
+    test("perf: crm-sync gather + semaphore", test_crm_sync_gather_concurrency)
+    test("perf: httpx limits + http2", test_httpx_pool_tuned)
+    test("perf: bulk contact upsert (unnest)", test_bulk_upsert_contacts)
     print("\n=== ALL TESTS PASSED ===")

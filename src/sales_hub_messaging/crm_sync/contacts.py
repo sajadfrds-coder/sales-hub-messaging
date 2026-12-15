@@ -67,13 +67,17 @@ class ContactSyncService:
                 pages += 1
                 if not page.items:
                     break
-                for person in page.items:
-                    if upserted >= max_contacts:
-                        break
-                    await store.upsert_crm_contact(
-                        self._pool, tenant_id, _person_to_contact(person)
-                    )
-                    upserted += 1
+                # ⭐ پرفورمنس: به‌جای N+1 (هر شخص یک pool.acquire + یک INSERT)،
+                # کل صفحه را در یک دستور multi-row unnest upsert می‌کنیم. ۵۰
+                # مخاطب: ۵۰ checkout → ۱. برای ۲۰۰۰ مخاطب: ~۴۰ صفحه × ۱ = ۴۰
+                # دستور به‌جای ۲۰۰۰.
+                remaining = max_contacts - upserted
+                batch = page.items[:remaining]
+                page_contacts = [_person_to_contact(p) for p in batch]
+                n = await store.upsert_crm_contacts_bulk(self._pool, tenant_id, page_contacts)
+                upserted += len(batch)
+                if upserted >= max_contacts:
+                    break
                 if len(page.items) < page_size:
                     break
                 page_number += 1

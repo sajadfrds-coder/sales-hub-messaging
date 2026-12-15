@@ -63,6 +63,11 @@ class CrmSyncWorker:
         self._settings = settings
         self._worker_id = f"crm-{id(self):x}"
         self._stopping = asyncio.Event()
+        # ⭐ پرفورمنس: نگاشت یادداشت‌ها به‌جای سریال، با gather موازی اجرا می‌شود.
+        # سمافور، همزمانی را به pool size / تحمل سرور CRM محدود می‌کند تا با
+        # batch_size=50 هم، ناگهان 50 درخواست هم‌زمان به سرور on-prem نزند.
+        self._concurrency = max(1, min(self._settings.worker.batch_size, 8))
+        self._sem = asyncio.Semaphore(self._concurrency)
 
     async def run_forever(self) -> None:
         logger.info("crm-sync worker started worker=%s", self._worker_id)
@@ -75,8 +80,13 @@ class CrmSyncWorker:
             if not rows:
                 await asyncio.sleep(self._settings.worker.poll_interval_s)
                 continue
-            for row in rows:
-                await self._process(row)
+            # ⭐ پرفورمنس: به‌جای ``for row: await _process(row)`` سریال، کل بچ
+            # را با gather موازی پردازش می‌کنیم. هر _process زیر سمافور است تا
+            # همزمانی به _concurrency (≤8) محدود بماند و pool/سرور CRM اشباع
+            # نشود. با batch=50 و concurrency=8، ~8 یادداشت هم‌زمان → ~8x throughput.
+            await asyncio.gather(
+                *(self._process(row) for row in rows), return_exceptions=True
+            )
         logger.info("crm-sync worker stopped")
 
     async def stop(self) -> None:
@@ -149,27 +159,30 @@ class CrmSyncWorker:
                     "crm-sync: no-op drain UPDATE ناموفق target=%s", row["target_id"]
                 )
             return
-        try:
-            payload: dict[str, Any] = _loads(row["payload"])
-            subject, content = render_business_note(payload)
-            gateway = await self._resolve_gateway(row)
-            crm_id = await gateway.save_business_note(
-                identity_id=row["crm_identity_id"],
-                subject=subject,
-                content=content,
-                dedup_marker=payload.get("marker"),
-            )
-        except CrmError as exc:
-            await self._on_error(row, exc)
-            return
-        except Exception as exc:
-            # هر خطای غیرمنتظره نباید worker را بکشد؛ به‌عنوان خطای موقت ثبت
-            # و retry می‌شود تا ردیف در SYNCING گیر نماند.
-            logger.exception("crm-sync unexpected error target=%s", row["target_id"])
-            await self._on_error(
-                row, CrmError("crm_unexpected", str(exc)[:300], transient=True)
-            )
-            return
+        # ⭐ سمافور: همزمانی فراخوانی CRM را به _concurrency محدود می‌کند تا
+        # gather با batch بزرگ، سرور on-prem / pool را غرق نکند.
+        async with self._sem:
+            try:
+                payload: dict[str, Any] = _loads(row["payload"])
+                subject, content = render_business_note(payload)
+                gateway = await self._resolve_gateway(row)
+                crm_id = await gateway.save_business_note(
+                    identity_id=row["crm_identity_id"],
+                    subject=subject,
+                    content=content,
+                    dedup_marker=payload.get("marker"),
+                )
+            except CrmError as exc:
+                await self._on_error(row, exc)
+                return
+            except Exception as exc:
+                # هر خطای غیرمنتظره نباید worker را بکشد؛ به‌عنوان خطای موقت ثبت
+                # و retry می‌شود تا ردیف در SYNCING گیر نماند.
+                logger.exception("crm-sync unexpected error target=%s", row["target_id"])
+                await self._on_error(
+                    row, CrmError("crm_unexpected", str(exc)[:300], transient=True)
+                )
+                return
         # مسیر موفقیت: crm_id قبل از UPDATE لاگ می‌شود تا اگر UPDATE شکست خورد،
         # یادداشت در CRM ثبت‌شده اما ردیف در SYNCING بماند، قابل بازیابی باشد.
         logger.info("crm synced target=%s crm_id=%s", row["target_id"], crm_id)

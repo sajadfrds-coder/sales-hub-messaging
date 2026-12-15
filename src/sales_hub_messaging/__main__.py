@@ -42,7 +42,7 @@ async def _cmd_send_worker(args: argparse.Namespace) -> None:
 
     settings = Settings()
     security.init(settings.security.master_key)
-    pool = await db_mod.create_pool(settings.database.url)
+    pool = await db_mod.create_pool(settings.database)
     channels = [Channel(c) for c in (args.channels.split(",") if args.channels else [])] or None
     try:
         if args.multi_tenant:
@@ -76,7 +76,7 @@ async def _cmd_crm_sync_worker(args: argparse.Namespace) -> None:
     # store.get_crm_config → security.decrypt(username/password) با _fernet=None
     # ciphertext خام برمی‌گرداند → احراز هویت CRM همهٔ مستأجران شکست می‌خورد.
     security.init(settings.security.master_key)
-    pool = await db_mod.create_pool(settings.database.url)
+    pool = await db_mod.create_pool(settings.database)
     gateway = (
         PayamgostarCrmGateway(settings.crm)
         if (settings.crm.base_url or settings.crm.wsdl_url)
@@ -113,7 +113,7 @@ async def _cmd_reaper(_args: argparse.Namespace) -> None:
     from sales_hub_messaging.sending.reaper import sweep, sweep_crm_sync
 
     settings = Settings()
-    pool = await db_mod.create_pool(settings.database.url)
+    pool = await db_mod.create_pool(settings.database)
     try:
         while True:
             # ⭐ رفع باگ: نسخهٔ قبلی فقط KeyboardInterrupt را می‌گرفت؛ هر خطای
@@ -151,7 +151,7 @@ async def _cmd_campaign(args: argparse.Namespace) -> None:
 
     settings = Settings()
     _security.init(settings.security.master_key)
-    pool = await db_mod.create_pool(settings.database.url)
+    pool = await db_mod.create_pool(settings.database)
     try:
         root = Path(settings.storage.root)
         files: list[outbox.FileIn] = []

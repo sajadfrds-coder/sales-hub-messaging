@@ -11,6 +11,13 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class DatabaseSettings(BaseModel):
     url: str = "postgresql://sales_hub:sales_hub@localhost:5432/sales_hub"
+    # ⭐ پرفورمنس: اندازهٔ pool قبلاً hardcode 2/10 بود و چند فرایند (api +
+    # send-worker + crm-sync + reaper) با هم Postgres را اشباع می‌کردند. حالا
+    # از محیط قابل تنظیم است؛ max_size=20 به 20 ارسال هم‌زمان اجازه می‌دهد.
+    pool_min: int = 2
+    pool_max: int = 20
+    command_timeout: float = 30.0
+    max_inactive_conn_lifetime: float = 300.0
 
 
 class SecuritySettings(BaseModel):
@@ -110,7 +117,9 @@ class TelegramUserSettings(BaseModel):
 
 
 class WorkerSettings(BaseModel):
-    batch_size: int = 10
+    # ⭐ پرفورمنس: batch_size قبلاً 10 بود → gather fan-out پایین. 50 با SKIP
+    # LOCKED ایمن است و pacing/سمافور همزمانی واقعی را محدود می‌کند.
+    batch_size: int = 50
     poll_interval_s: float = 2.0
     max_attempts: int = 5
     backoff_base_s: float = 30.0
