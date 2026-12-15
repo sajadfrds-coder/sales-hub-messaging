@@ -375,6 +375,34 @@ async def claim_due_items(
         )
 
 
+async def renew_lease(
+    pool: asyncpg.Pool, sti_id: str, worker_id: str
+) -> bool:
+    """تمدید ``claimed_at`` برای یک ردیف SENDING در حال پردازش (heartbeat).
+
+    ⭐ رفع race reaper↔worker: ``claim_due_items`` یک‌بار ``claimed_at=now()`` را
+    ست می‌کند و دیگر هرگز. اگر فراخوانی آداپتور (آپلود فایل بزرگ/قفل pacing/
+    FloodWait) طولانی‌تر از ``lease_s`` شود، reaper ردیف زنده را به UNKNOWN
+    می‌برد و ردیف CRM sync stale می‌سازد. worker هنگام فراخوانی آداپتور هر
+    ``lease_s/3`` این تابع را صدا می‌زند تا lease تمدید شود.
+
+    فقط در صورتی تمدید می‌شود که ردیف هنوز ``SENDING`` و متعلق به همین worker
+    (``claimed_by``) باشد؛ اگر reaper یا finalize پیش‌تر وضعیت را عوض کرده‌اند،
+    heartbeat بی‌اثر می‌شود (False) و worker نتیجهٔ race را احترام می‌گذارد.
+    """
+    async with pool.acquire() as conn:
+        result = await conn.execute(
+            """
+            UPDATE send_target_items
+            SET claimed_at = now()
+            WHERE id = $1 AND status = 'SENDING' AND claimed_by = $2
+            """,
+            sti_id,
+            worker_id,
+        )
+    return result.endswith(" 1")
+
+
 async def consent_active(pool: asyncpg.Pool, contact_id: str) -> bool:
     """بررسی زندهٔ رضایت در لحظهٔ ارسال.
 
@@ -666,7 +694,8 @@ async def _maybe_create_crm_sync(
 
 
 async def requeue_stuck_items(
-    pool: asyncpg.Pool, lease_s: int, *, write_back_enabled: bool = True
+    pool: asyncpg.Pool, lease_s: int, *, write_back_enabled: bool = True,
+    batch_limit: int = 200,
 ) -> int:
     """آیتم‌های SENDING که Worker آن‌ها در زمان lease پاسخ نداده → UNKNOWN.
 
@@ -678,6 +707,11 @@ async def requeue_stuck_items(
     کند در نهایت نتیجهٔ واقعی را گزارش دهد، finalize ردیف UNKNOWN را به
     نتیجهٔ قطعی بازنویسی و سپس ردیف CRM sync را (با payload صحیح) می‌سازد.
     وضعیت target/request همچنان به‌روز می‌شود تا UI وضعیت UNKNOWN را نشان دهد.
+
+    ⭐ ``batch_limit``: هر sweep تنها این تعداد ردیف را در یک تراکنش می‌بندد تا
+    در انبوهی از ردیف‌های گیر‌کرده (مثلاً بعد از قطعی طولانی worker) یک تراکنش
+    غول‌پیکر قفل‌های claim را نگه ندارد؛ باقی‌مانده در tick بعدی reaper گرفته
+    می‌شود.
     """
     async with pool.acquire() as conn, conn.transaction():
         stuck = await conn.fetch(
@@ -686,10 +720,16 @@ async def requeue_stuck_items(
                 SET status='UNKNOWN', finalized_at=now(),
                     last_error_class='unknown', last_error_code='worker_lost',
                     claimed_at=NULL, claimed_by=NULL, updated_at=now()
-                WHERE status='SENDING' AND claimed_at < now() - ($1||' seconds')::interval
+                WHERE id IN (
+                    SELECT id FROM send_target_items
+                    WHERE status='SENDING'
+                      AND claimed_at < now() - ($1||' seconds')::interval
+                    LIMIT $2
+                )
                 RETURNING id, target_id
                 """,
             lease_s,
+            int(batch_limit),
         )
         for row in stuck:
             await _maybe_create_crm_sync(

@@ -208,6 +208,11 @@ class ApiSettings(BaseModel):
     # حداکثر حجم بدنهٔ وب‌هوک (KB) — Updateهای بله/تلگرام کوچک‌اند؛ رد زودهنگام
     # برای جلوگیری از DoS حافظه با بدنهٔ چند-گیگابایتی.
     webhook_max_body_kb: int = 64
+    # ⭐ محدودیت نرخ وب‌هوک (token bucket) — دفاع در برابر طوفان Update جعلی
+    # یا retry loop نامحدود پیام‌رسان. به ازای هر راز مسیر، burst/rps جدا.
+    # 0 = بدون محدودیت (legacy). پیش‌فرض ۳۰ req/s با burst ۶۰.
+    webhook_rate_limit_rps: int = 30
+    webhook_rate_limit_burst: int = 60
 
 
 class Settings(BaseSettings):

@@ -121,25 +121,33 @@ async def revoke_api_key(pool: asyncpg.Pool, tenant_id: str, key_id: str) -> Non
 
 
 async def authenticate_api_key(pool: asyncpg.Pool, key: str) -> Tenant:
-    """احراز هویت مستأجر با هدر X-API-Key — خطا یعنی کلید نامعتبر/لغوشده."""
+    """احراز هویت مستأجر با هدر X-API-Key — خطا یعنی کلید نامعتبر/لغوشده.
+
+    ⭐ throttle ``last_used_at``: به‌جای UPDATE در هر فراخوانی (write amplification
+    روی کلیدهای داغ)، فقط اگر آخرین به‌روزرسانی بیشتر از ۶۰ ثانیه پیش باشد یا
+    NULL باشد UPDATE می‌شود. SELECT هم آخرین زمان را می‌آورد تا تصمیم گرفته شود.
+    """
+    kh = hash_api_key(key)
     async with pool.acquire() as conn:
         row = await conn.fetchrow(
             """
-            SELECT t.id, t.slug, t.display_name, t.status
+            SELECT t.id, t.slug, t.display_name, t.status, k.last_used_at
             FROM tenant_api_keys k
             JOIN tenants t ON t.id = k.tenant_id
             WHERE k.key_hash = $1 AND k.revoked_at IS NULL
             """,
-            hash_api_key(key),
+            kh,
         )
         if row is None:
             raise TenantNotFound("کلید API نامعتبر یا لغو شده است.")
         if row["status"] != "ACTIVE":
             raise TenantNotFound(f"وضعیت مستأجر «{row['status']}» فعال نیست.")
-        await conn.execute(
-            "UPDATE tenant_api_keys SET last_used_at=now() WHERE key_hash=$1",
-            hash_api_key(key),
-        )
+        last_used = row["last_used_at"]
+        if last_used is None or (datetime.now(UTC) - last_used).total_seconds() > 60:
+            await conn.execute(
+                "UPDATE tenant_api_keys SET last_used_at=now() WHERE key_hash=$1",
+                kh,
+            )
     return Tenant(str(row["id"]), row["slug"], row["display_name"], row["status"])
 
 

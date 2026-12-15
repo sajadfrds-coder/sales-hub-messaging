@@ -21,8 +21,10 @@ ref_code دارد یا تطبیق دستی) انجام می‌شود.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import secrets
+import time
 from typing import Any
 
 from fastapi import APIRouter, Request
@@ -54,12 +56,52 @@ WELCOME_PLAIN = (
 )
 
 
+class _TokenBucket:
+    """Token bucket ساده per-key (در-فرایندی) برای محدودیت نرخ وب‌هوک.
+
+    به‌اندازهٔ کافی برای دفاع در برابر طوفان از یک راز مشخص است؛ توزیع‌شده
+    نیست (چون وب‌هوک معمولاً به یک نمونه می‌رسد یا LB sticky است). برای چندین
+    نمونه، این یک لایهٔ اولیه است و rate-limiting واقعی باید در پروکسی/میدل‌ور
+    باشد.
+    """
+
+    def __init__(self, rps: int, burst: int) -> None:
+        self._capacity = max(int(burst), 1)
+        self._rate = max(float(rps), 0.0)
+        self._tokens: dict[str, tuple[float, float]] = {}  # key -> (tokens, ts)
+        self._lock = asyncio.Lock()
+
+    async def allow(self, key: str) -> bool:
+        if self._rate <= 0:
+            return True
+        now = time.monotonic()
+        async with self._lock:
+            tokens, ts = self._tokens.get(key, (self._capacity, now))
+            # پر شدن بر اساس زمان سپری‌شده
+            tokens = min(self._capacity, tokens + (now - ts) * self._rate)
+            if tokens >= 1.0:
+                tokens -= 1.0
+                self._tokens[key] = (tokens, now)
+                return True
+            self._tokens[key] = (tokens, now)
+            return False
+
+
 def build_webhook_router(pool: Any, settings: Settings) -> APIRouter:
     """Router وب‌هوک — بدون احراز هویت هدری؛ رازِ یکتا «در مسیر» است."""
     router = APIRouter(prefix="/api/v1/webhooks", tags=["webhooks"])
+    rate_limiter = _TokenBucket(
+        settings.api.webhook_rate_limit_rps, settings.api.webhook_rate_limit_burst
+    )
 
     @router.post("/{platform}/{secret}", summary="دریافت Update پیام‌رسان (بله/تلگرام)")
     async def receive(platform: str, secret: str, request: Request) -> dict[str, Any]:
+        # ⭐ rate limit (token bucket per secret): دفاع در برابر طوفان Update جعلی
+        # یا retry loop نامحدود. قبل از هر کار سنگین (parse/DB) بررسی می‌شود.
+        if not await rate_limiter.allow(secret):
+            return JSONResponse(
+                status_code=429, content={"ok": False, "error": "rate_limited"}
+            )
         # ⭐ گارد حجم بدنه (DoS): قبل از خواندن بدنه، Content-Length را بررسی کن.
         max_bytes = settings.api.webhook_max_body_kb * 1024
         cl = request.headers.get("content-length")

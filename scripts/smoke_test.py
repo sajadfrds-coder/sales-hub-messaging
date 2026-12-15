@@ -475,6 +475,41 @@ def test_rubika_non_dict_guard() -> None:
         raise AssertionError("list data must not crash _file_inline")
 
 
+def test_webhook_rate_limiter() -> None:
+    """⭐ token bucket: burst مجاز سپس رد، و پر شدن پس از زمان."""
+    import asyncio as _aio
+    from sales_hub_messaging.api.webhooks import _TokenBucket
+
+    async def _run() -> None:
+        bucket = _TokenBucket(rps=10, burst=3)
+        # burst ۳ → سه تا مجاز
+        allowed = [await bucket.allow("s1") for _ in range(3)]
+        assert allowed == [True, True, True], f"burst should allow 3: {allowed}"
+        # چهارم → رد
+        assert await bucket.allow("s1") is False, "4th should be denied"
+        # کلید مستقل bucket جدا دارد
+        assert await bucket.allow("s2") is True, "separate key has own bucket"
+        # پس از 0.2s با rps=10 → ~2 توکن پر شده، یک درخواست مجاز
+        await _aio.sleep(0.2)
+        assert await bucket.allow("s1") is True, "should refill after wait"
+        # rps=0 → همیشه مجاز (legacy/off)
+        off = _TokenBucket(rps=0, burst=1)
+        assert await off.allow("x") is True, "rps=0 means no limit"
+
+    _aio.run(_run())
+
+
+def test_renew_lease_sql_shape() -> None:
+    """⭐ renew_lease فقط شکل SQL را تأیید می‌کند (بدون DB): تابع موجود است و
+    worker_id را در WHERE می‌گذارد تا heartbeat مالکیت را محترم بشمارد."""
+    import inspect
+    from sales_hub_messaging.sending import outbox
+
+    src = inspect.getsource(outbox.renew_lease)
+    assert "claimed_by = $2" in src, "renew_lease must guard on claimed_by (ownership)"
+    assert "status = 'SENDING'" in src, "renew_lease must only renew SENDING rows"
+
+
 if __name__ == "__main__":
     print("=== Sales Hub Messaging — Smoke Test ===\n")
     test("normalize_phone (Persian/Arabic/landline)", test_normalize_phone)
@@ -502,4 +537,7 @@ if __name__ == "__main__":
     test("eitaa truthy ok check", test_eitaa_truthy_ok)
     test("telegram_user proxy validation", test_tg_user_proxy_validation)
     test("rubika non-dict guard", test_rubika_non_dict_guard)
+    # ---- round-2 hardening tests ----
+    test("webhook token-bucket rate limiter", test_webhook_rate_limiter)
+    test("renew_lease ownership guard (SQL shape)", test_renew_lease_sql_shape)
     print("\n=== ALL TESTS PASSED ===")

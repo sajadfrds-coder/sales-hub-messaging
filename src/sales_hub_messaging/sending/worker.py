@@ -18,10 +18,11 @@ Backoff: ``min(cap, base * factor^(n-1)) * (1 + jitter)`` و در صورت وج�
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import random
 import time
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -189,6 +190,37 @@ class SendWorker:
                     )
         return len(items)
 
+    @contextlib.asynccontextmanager
+    async def _heartbeat(self, sti_id: str) -> AsyncIterator[None]:
+        """تمدید lease در حین فراخوانی آداپتور (ضد دزدیده‌شدن توسط reaper).
+
+        هر ``lease_s/3`` ثانیه، ``claimed_at`` را تمدید می‌کند تا فراخوانی طولانی
+        (آپلود فایل بزرگ، FloodWait، قفل pacing) باعث نشود reaper ردیف زنده را
+        به UNKNOWN ببرد. در خروج (موفق یا خطا) task متوقف می‌شود.
+        """
+        lease_s = max(int(self._settings.worker.sending_lease_s), 30)
+        interval = max(lease_s / 3, 10.0)
+
+        async def _loop() -> None:
+            try:
+                while True:
+                    await asyncio.sleep(interval)
+                    if self._stopping.is_set():
+                        return
+                    await outbox.renew_lease(self._pool, sti_id, self._worker_id)
+            except asyncio.CancelledError:
+                return
+            except Exception:  # noqa: BLE001 — heartbeat نباید فراخوانی را بشکند
+                logger.debug("heartbeat خطا (sti=%s)", sti_id, exc_info=True)
+
+        task = asyncio.create_task(_loop())
+        try:
+            yield
+        finally:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
     async def _process_item(self, item: dict[str, Any] | asyncpg.Record) -> None:
         started = datetime.now(UTC)
         t0 = time.monotonic()
@@ -223,15 +255,18 @@ class SendWorker:
                 )
                 return
             idem = str(item["id"])
-            if item["kind"] == "document":
-                file_path = _resolve_storage_path(
-                    self._settings.storage.root, item["storage_key"]
-                )
-                result = await adapter.send_document(
-                    handle, file_path, caption, idempotency_key=idem
-                )
-            else:
-                result = await adapter.send_text(handle, caption, idempotency_key=idem)
+            # ⭐ heartbeat: lease را در حین فراخوانی طولانی آداپتور تمدید می‌کند
+            # تا reaper ردیف زنده را به UNKNOWN نزند (آپلود بزرگ/FloodWait/pacing).
+            async with self._heartbeat(idem):
+                if item["kind"] == "document":
+                    file_path = _resolve_storage_path(
+                        self._settings.storage.root, item["storage_key"]
+                    )
+                    result = await adapter.send_document(
+                        handle, file_path, caption, idempotency_key=idem
+                    )
+                else:
+                    result = await adapter.send_text(handle, caption, idempotency_key=idem)
         except PermanentSendError as exc:
             await self._record(item, started, t0, "FAILED", exc, result=None)
         except TransientSendError as exc:
