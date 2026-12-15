@@ -257,6 +257,39 @@ def test_contact_sync_pace_and_caps() -> None:
     assert -(2**63) <= k1 < 2**63, "lock key must fit postgres bigint"
 
 
+def test_contact_sync_incremental_filter() -> None:
+    """⭐ سینک افزایشی: فیلتر ModifyDate + fallback امن به full-pull."""
+    import inspect
+
+    from sales_hub_messaging.crm_sync import contacts as cs
+
+    # watermark خالی → بدون فیلتر (full pull اولین بار)
+    assert cs.ContactSyncService._build_modify_filter("") is None
+    assert cs.ContactSyncService._build_modify_filter(None) is None
+    # watermark موجود → فیلتر ModifyDate>watermark
+    q = cs.ContactSyncService._build_modify_filter("2026-12-15T10:00:00")
+    assert q is not None and len(q) == 1
+    assert q[0]["Field"] == "ModifyDate"
+    assert q[0]["Operator"] == cs._OPERATOR_GREATER_THAN
+    assert q[0]["Value"] == "2026-12-15T10:00:00"
+    assert q[0]["LogicalOperator"] == 0
+    # _sync_inner باید watermark + فیلتر + fallback داشته باشد
+    inner = inspect.getsource(cs.ContactSyncService._sync_inner)
+    assert "_load_watermark" in inner, "must compute watermark for incremental sync"
+    assert "_build_modify_filter" in inner, "must build ModifyDate filter"
+    assert "full-pull fallback" in inner, "must fall back to full pull if filter rejected"
+    # fallback فقط برای خطای غیر-auth (auth نباید fallback بخورد → خطر قفل حساب)
+    assert "crm_invalid_credentials" in cs._AUTH_ERROR_CODES
+    assert "crm_account_locked" in cs._AUTH_ERROR_CODES
+    # _find_page_with_retry باید queries را بپذیرد
+    assert "queries" in inspect.getsource(cs.ContactSyncService._find_page_with_retry)
+    # find_persons هم queries را می‌پذیرد (قرارداد REST)
+    from sales_hub_messaging.crm.payamgostar_rest import PayamgostarRestClient
+    import inspect as _i
+
+    assert "queries" in _i.signature(PayamgostarRestClient.find_persons).parameters
+
+
 def test_verify_cooldown_logic() -> None:
     """⭐ محافظت از قفل حساب: verify cooldown per-tenant."""
     from sales_hub_messaging.api import onboarding as onb
@@ -901,6 +934,7 @@ if __name__ == "__main__":
     test("CRM read-only structural (no write fields)", test_crm_readonly_structural)
     test("CRM gateway has no write methods", test_crm_gateway_has_no_write_methods)
     test("contact-sync pace + hard caps + advisory lock", test_contact_sync_pace_and_caps)
+    test("contact-sync incremental ModifyDate filter + safe fallback", test_contact_sync_incremental_filter)
     test("verify cooldown per-tenant (account-lock guard)", test_verify_cooldown_logic)
     # ---- new audit-pass tests ----
     test("SSRF guard (reject private/loopback, allow dev)", test_ssrf_guard)

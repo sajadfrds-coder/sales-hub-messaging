@@ -53,6 +53,22 @@ DEFAULT_PACE_S = 0.25
 #: گذرا کل سینک را قطع نکند، بی‌آنکه سرور را زیر بار retry ببرد.
 MAX_PAGE_RETRIES = 3
 PAGE_RETRY_BASE_S = 1.0
+#: ⭐ کدهای خطای auth — برای این‌ها fallback به full-pull نمی‌زنیم (یک auth
+#: اضافه خطر قفل حساب دارد). فقط خطای «فیلتر پشتیبانی نشد» fallback می‌خورد.
+_AUTH_ERROR_CODES = frozenset(
+    {
+        "crm_invalid_credentials",
+        "crm_account_locked",
+        "crm_auth_unreachable",
+        "crm_auth_endpoint_rejected",
+        "crm_auth_bad_payload",
+    }
+)
+#: کد عملگر «بزرگ‌تر از» در CrmObjectFindQueryModel پیام‌گستر. مستندات
+#: رسمی فقط 0/11/12 را پوشش می‌دهد، پس این یک **حدس متداول** است — اما
+#: ایمن است: اگر پیام‌گستر این عملگر را نشناسد، خطای قطعی می‌دهد و ما
+#: خود‌به‌خود به pull کامل برمی‌گردیم (بدون شکستن سینک).
+_OPERATOR_GREATER_THAN = 2
 
 
 def _tenant_lock_key(tenant_id: str) -> int:
@@ -120,16 +136,57 @@ class ContactSyncService:
         pages = 0
         try:
             gateway = await self._resolver.get(tenant_id)
+            # ⭐ سینک افزایشی (کاهش اختلال پیام‌گستر): به‌جای کشیدنِ همیشگیِ
+            # همهٔ اشخاص از صفحهٔ ۱، فقط مخاطبین «جدید/تغییریافته» را می‌خوانیم.
+            # watermark = جدیدترین ModifyDateای که از قبل در crm_contacts داریم.
+            # فیلتر سرور-side ModifyDate>watermark را به person/find می‌دهیم؛ اگر
+            # پیام‌گستر این فیلتر/عملگر را پشتیبانی نکرد (خطای قطعی غیر-auth)،
+            # خود‌به‌خود به pull کامل (رفتار قبلی) برمی‌گردیم — بدون شکستن سینک
+            # و بدون تکرار auth. بدترین حالت = رفتار فعلی؛ بهترین حالت = فقط
+            # چند مخاطب جدید → ۱ فراخوانی به‌جای ۴۰.
+            watermark = await self._load_watermark(tenant_id)
+            queries = self._build_modify_filter(watermark)
+            filter_disabled = False
             page_number = 1
             while upserted < max_contacts:
-                page: PersonPage = await self._find_page_with_retry(
-                    gateway, page_number=page_number, page_size=page_size
-                )
+                try:
+                    page: PersonPage = await self._find_page_with_retry(
+                        gateway,
+                        page_number=page_number,
+                        page_size=page_size,
+                        queries=queries,
+                    )
+                except CrmError as exc:
+                    # فقط در صفحهٔ اول و فقط برای خطای «فیلتر پشتیبانی نشد»
+                    # fallback می‌زنیم. خطای auth یا خطای موقت مستقیماً می‌رود
+                    # (fallback روی auth = یک auth اضافه = خطر قفل حساب).
+                    if (
+                        page_number == 1
+                        and queries is not None
+                        and not exc.transient
+                        and exc.code not in _AUTH_ERROR_CODES
+                    ):
+                        logger.warning(
+                            "Payamgostar ModifyDate filter rejected (code=%s) — "
+                            "full-pull fallback برای tenant=%s",
+                            exc.code,
+                            tenant_id[:8],
+                        )
+                        queries = None
+                        filter_disabled = True
+                        page = await self._find_page_with_retry(
+                            gateway,
+                            page_number=1,
+                            page_size=page_size,
+                            queries=None,
+                        )
+                    else:
+                        raise
                 pages += 1
                 if not page.items:
                     break
-                # ⭐ پرفورمنس: به‌جای N+1 (هر شخص یک pool.acquire + یک INSERT)،
-                # کل صفحه را در یک دستور multi-row unnest upsert می‌کنیم.
+                # ⭐ پرفورمنس: به‌جای N+1، کل صفحه را در یک دستور multi-row unnest
+                # upsert می‌کنیم.
                 remaining = max_contacts - upserted
                 batch = page.items[:remaining]
                 page_contacts = [_person_to_contact(p) for p in batch]
@@ -150,24 +207,35 @@ class ContactSyncService:
             raise
         await self._finish_run(run_id, status="DONE", upserted=upserted, pages=pages)
         logger.info(
-            "crm contacts synced tenant=%s upserted=%s pages=%s", tenant_id, upserted, pages
+            "crm contacts synced tenant=%s upserted=%s pages=%s incremental=%s",
+            tenant_id, upserted, pages, not filter_disabled,
         )
         return {
             "run_id": str(run_id),
             "contacts_upserted": upserted,
             "pages_fetched": pages,
             "max_contacts": max_contacts,
+            "incremental": not filter_disabled,
         }
 
     async def _find_page_with_retry(
-        self, gateway: Any, *, page_number: int, page_size: int
+        self,
+        gateway: Any,
+        *,
+        page_number: int,
+        page_size: int,
+        queries: list[dict[str, Any]] | None = None,
     ) -> PersonPage:
-        """یک صفحه با retry محدودِ backoff روی خطای موقت — خطای قطعی فوراً می‌رود."""
+        """یک صفحه با retry محدودِ backoff روی خطای موقت — خطای قطعی فوراً می‌رود.
+
+        ``queries``: فیلتر CrmObjectFindQueryModel (مثلاً ModifyDate>watermark)
+        یا None برای pull بدون فیلتر.
+        """
         last_exc: Exception | None = None
         for attempt in range(1, MAX_PAGE_RETRIES + 1):
             try:
                 return await gateway.find_persons(
-                    page_number=page_number, page_size=page_size
+                    page_number=page_number, page_size=page_size, queries=queries
                 )
             except CrmError as exc:
                 if not exc.transient:
@@ -177,6 +245,41 @@ class ContactSyncService:
                 await asyncio.sleep(PAGE_RETRY_BASE_S * (2 ** (attempt - 1)))
         assert last_exc is not None
         raise last_exc
+
+    async def _load_watermark(self, tenant_id: str) -> str:
+        """جدیدترین ModifyDate ذخیره‌شده برای مستأجر (watermark سینک افزایشی).
+
+        ``crm_modify_date`` به‌صورت متن ISO8601 ذخیره می‌شود (``_stringify_date``
+        هر ``/Date()/`` را به ISO تبدیل می‌کند) پس MAX لغوی ≡ MAX زمانی است.
+        نبود مخاطب قبلی → رشتهٔ خالی → بدون فیلتر (full pull اولین بار).
+        """
+        value = await self._pool.fetchval(
+            "SELECT MAX(crm_modify_date) FROM crm_contacts "
+            "WHERE tenant_id = $1 AND crm_modify_date <> ''",
+            tenant_id,
+        )
+        return str(value) if value else ""
+
+    @staticmethod
+    def _build_modify_filter(
+        watermark: str,
+    ) -> list[dict[str, Any]] | None:
+        """فیلتر ``ModifyDate > watermark`` برای person/find؛ None اگر watermark خالی.
+
+        ⚠️ ``_OPERATOR_GREATER_THAN`` یک حدس است (مستندات رسمی فقط 0/11/12 را
+        پوشش می‌دهد). ایمن است چون خطای قطعیِ عملگر ناشناخته → fallback به
+        pull کامل در ``_sync_inner``.
+        """
+        if not watermark:
+            return None
+        return [
+            {
+                "LogicalOperator": 0,
+                "Field": "ModifyDate",
+                "Operator": _OPERATOR_GREATER_THAN,
+                "Value": watermark,
+            }
+        ]
 
     async def register_for_sending(
         self,
