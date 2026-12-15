@@ -213,6 +213,9 @@ class ApiSettings(BaseModel):
     # 0 = بدون محدودیت (legacy). پیش‌فرض ۳۰ req/s با burst ۶۰.
     webhook_rate_limit_rps: int = 30
     webhook_rate_limit_burst: int = 60
+    # ⭐ بک‌اند توزیع‌شده: اگر تنظیم شود، rate limiter از Redis (atomیک Lua) استفاده
+    # می‌کند تا چند نمونه پشت LB یک سقف مشترک داشته باشند. خالی → در-فرایندی.
+    rate_limit_redis_url: str = ""
 
 
 class Settings(BaseSettings):

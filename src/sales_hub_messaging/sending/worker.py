@@ -29,7 +29,7 @@ from typing import Any
 
 import asyncpg
 
-from sales_hub_messaging import security
+from sales_hub_messaging import metrics as _metrics, security
 from sales_hub_messaging.config import Settings
 from sales_hub_messaging.domain.enums import Channel, ErrorClass, ItemStatus
 from sales_hub_messaging.domain.ports import (
@@ -367,6 +367,13 @@ class SendWorker:
             error_class=error_class,
             error_code=getattr(error, "code", None),
             write_back_enabled=self._settings.crm.write_back_enabled,
+        )
+        # ⭐ observability: شمارش نتیجه و مدت فراخوانی آداپتور.
+        _metrics.SENDS_TOTAL.labels(
+            channel=str(item["platform"]), status=outcome
+        ).inc()
+        _metrics.SEND_DURATION.labels(channel=str(item["platform"])).observe(
+            max(0.0, time.monotonic() - t0)
         )
 
     def _backoff_delay(self, attempt_no: int, retry_after_s: int | None) -> float:

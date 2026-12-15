@@ -59,6 +59,13 @@ _NOTE_ENDPOINT_CANDIDATES = (
     "api/v2/crmobject/businessnote/create",
 )
 
+#: کاندیداهای REST جست‌وجوی یادداشت (dedup) — best-effort: اگر هیچ‌کدام روی
+#: این نصب وجود نداشتند، dedup خاموش می‌شود و ثبت ادامه می‌یابد (نه خطا).
+_NOTE_FIND_CANDIDATES = (
+    "api/v2/crmobject/note/find",
+    "api/v2/crmobject/businessnote/find",
+)
+
 #: فیلد متن یادداشت در بدنهٔ create — هر نصب یکی از این دو را می‌پذیرد.
 _NOTE_BODY_STYLES = ("Content", "Description")
 
@@ -118,6 +125,8 @@ class PayamgostarRestClient:
         # کش endpoint/body سبکِ موفق برای یادداشت (پس از اولین ثبت موفق ثابت می‌ماند)
         self._note_endpoint: str | None = note_endpoint or None
         self._note_body_style: str | None = None
+        # کش مسیر find موفق برای dedup (None = هنوز امتحان نشده/پشتیبانی نمی‌شود)
+        self._note_find_path: str | None = None
 
     async def close(self) -> None:
         await self._client.aclose()
@@ -259,6 +268,53 @@ class PayamgostarRestClient:
         return payload
 
     # ------------------------------------------------------------------ note
+
+    async def find_notes_for_identity(self, identity_id: str) -> list[dict[str, Any]]:
+        """جست‌وجوی یادداشت‌های یک هویت (best-effort) — برای dedup پیش از ثبت.
+
+        ⭐ انگیزه: همانند SOAP (``_soap_note_exists``)، در retry بعد از timeout
+        نباید یادداشت تکراری ثبت شود. REST هیچ endpoint جست‌وجوی تضمین‌شده‌ای در
+        کلاینت رسمی ندارد، پس کاندیداهای ``note/find``/``businessnote/find`` را
+        به‌ترتیب امتحان می‌کنیم؛ اگر هیچ‌کدام جواب نداد (404/400/خطا)، لیست خالی
+        برمی‌گردد → dedup خاموش و ثبت ادامه می‌یابد (نه خطا، نه تکرار اجباری).
+
+        کوئری بر اساس ``IdentityId`` با Operator Equals (0) ساخته می‌شود؛ پاسخ
+        می‌تواند ``data`` یا ``Data`` باشد (PascalCase در نسخه‌های legacy).
+        """
+        if not identity_id:
+            return []
+        body: dict[str, Any] = {
+            "Queries": [
+                {
+                    "LogicalOperator": 0,
+                    "Field": "IdentityId",
+                    "Operator": 0,  # Equals
+                    "Value": identity_id,
+                }
+            ],
+            "Orders": [],
+            "SelectFields": [],
+            "PageNumber": 1,
+            "PageSize": 50,
+        }
+        for path in _NOTE_FIND_CANDIDATES:
+            try:
+                response = await self._request(
+                    "POST", path, json_body=body, passthrough=(404, 400)
+                )
+            except CrmError:
+                # خطای شبکه/احراز هویت → این کاندیدای بعدی یا همه خاموش
+                continue
+            if response.status_code in (404, 400):
+                continue  # این endpoint وجود ندارد یا بدنه را نمی‌پذیرد
+            payload = _json(response, default={})
+            if not isinstance(payload, dict):
+                continue
+            data = payload.get("data") or payload.get("Data")
+            if isinstance(data, list):
+                self._note_find_path = path
+                return [n for n in data if isinstance(n, dict)]
+        return []
 
     async def create_note(
         self,

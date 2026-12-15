@@ -29,6 +29,7 @@ import logging
 import threading
 from typing import Any
 
+from sales_hub_messaging import metrics as _metrics
 from sales_hub_messaging.config import CrmSettings
 from sales_hub_messaging.crm.payamgostar_rest import (
     PayamgostarRestClient,
@@ -118,6 +119,21 @@ class PayamgostarCrmGateway(CrmGateway):
 
         rest = self._rest
         if rest is not None and self._note_mode != "soap":
+            # ⭐ dedup پیش از ثبت REST: اگر یادداشتی با همین marker از قبل وجود
+            # داشت (مثلاً بعد از timeout که ثبت موفق بوده ولی پاسخ نرسیده)، از
+            # ثبت تکراری صرف‌نظر می‌شود — همان گاردی که SOAP با GetBusinessNote دارد.
+            if dedup_marker:
+                try:
+                    existing = await rest.find_notes_for_identity(identity_id)
+                except Exception:  # noqa: BLE001 — استعلام dedup نباید ثبت را بشکند
+                    existing = []
+                if _rest_note_has_marker(existing, dedup_marker):
+                    logger.info(
+                        "یادداشت REST با marker=%s قبلاً ثبت شده؛ صرف‌نظر", dedup_marker
+                    )
+                    self._note_mode = "rest"
+                    _metrics.CRM_NOTE_WRITE.labels(result="dedup_skipped").inc()
+                    return None
             try:
                 crm_id = await rest.create_note(
                     identity_id=identity_id,
@@ -131,6 +147,7 @@ class PayamgostarCrmGateway(CrmGateway):
                 logger.warning("ثبت یادداشت REST ناموفق (%s)؛ SOAP امتحان می‌شود", exc.code)
             else:
                 self._note_mode = "rest"
+                _metrics.CRM_NOTE_WRITE.labels(result="created").inc()
                 return crm_id
         # SOAP (تنظیم صریح یا fallback)
         return await self._save_soap(identity_id, subject, content, code, dedup_marker)
@@ -149,6 +166,7 @@ class PayamgostarCrmGateway(CrmGateway):
                     "یادداشت با marker=%s قبلاً ثبت شده؛ از ثبت تکراری صرف‌نظر شد",
                     dedup_marker,
                 )
+                _metrics.CRM_NOTE_WRITE.labels(result="dedup_skipped").inc()
                 return None
             result = client.service.SaveBusinessNote(
                 userName=self._settings.username,
@@ -166,6 +184,7 @@ class PayamgostarCrmGateway(CrmGateway):
             crm_id = getattr(result, "CrmId", None)
             if crm_id is None and isinstance(result, (str, int)):
                 crm_id = result
+            _metrics.CRM_NOTE_WRITE.labels(result="created").inc()
             return str(crm_id) if crm_id else None
 
         try:
@@ -393,6 +412,26 @@ def _soap_note_exists(client: Any, settings: CrmSettings, identity_id: str, mark
     except Exception:  # noqa: BLE001
         return False  # استعلام ممکن نبود؛ در سمت ثبت ادامه می‌دهیم
     return marker in str(result)
+
+
+def _rest_note_has_marker(notes: list[dict[str, Any]], marker: str) -> bool:
+    """بررسی dedup برای REST: آیا marker در Subject/Content یادداشت‌های موجود است؟
+
+    marker در ``_append_marker`` به Subject اضافه می‌شود؛ این تابع Subject و
+    Content هر یادداشت برگشتی از ``find_notes_for_identity`` را جست‌وجو می‌کند.
+    اگر ``find_notes`` لیست خالی برگرداند (endpoint پشتیبانی نمی‌شد) → False
+    و ثبت ادامه می‌یابد (dedup خاموش، نه خطا).
+    """
+    if not marker or not notes:
+        return False
+    for note in notes:
+        haystack = " ".join(
+            str(note.get(k, ""))
+            for k in ("Subject", "subject", "Content", "Description", "content", "description")
+        )
+        if marker in haystack:
+            return True
+    return False
 
 
 def _to_crm_error(exc: Exception) -> CrmError:

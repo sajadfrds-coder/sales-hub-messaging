@@ -14,10 +14,13 @@ dependencies = [
     "cryptography>=42.0",
     "pydantic>=2.7",
     "pydantic-settings>=2.3",
+    "prometheus-client>=0.20",
 ]
 
 [project.optional-dependencies]
 api = ["fastapi>=0.111", "uvicorn[standard]>=0.30"]
+# بک‌اند توزیع‌شدهٔ rate limiting و cache؛ بدون آن در-فرایندی استفاده می‌شود.
+redis = ["redis>=5.0"]
 crm = ["zeep>=4.0"]
 telegram-user = ["telethon>=1.36", "cryptg>=0.4"]
 dev = ["ruff>=0.4"]

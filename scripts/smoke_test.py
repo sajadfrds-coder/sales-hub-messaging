@@ -478,10 +478,10 @@ def test_rubika_non_dict_guard() -> None:
 def test_webhook_rate_limiter() -> None:
     """⭐ token bucket: burst مجاز سپس رد، و پر شدن پس از زمان."""
     import asyncio as _aio
-    from sales_hub_messaging.api.webhooks import _TokenBucket
+    from sales_hub_messaging.rate_limit import InProcessTokenBucket
 
     async def _run() -> None:
-        bucket = _TokenBucket(rps=10, burst=3)
+        bucket = InProcessTokenBucket(rps=10, burst=3)
         # burst ۳ → سه تا مجاز
         allowed = [await bucket.allow("s1") for _ in range(3)]
         assert allowed == [True, True, True], f"burst should allow 3: {allowed}"
@@ -493,10 +493,48 @@ def test_webhook_rate_limiter() -> None:
         await _aio.sleep(0.2)
         assert await bucket.allow("s1") is True, "should refill after wait"
         # rps=0 → همیشه مجاز (legacy/off)
-        off = _TokenBucket(rps=0, burst=1)
+        off = InProcessTokenBucket(rps=0, burst=1)
         assert await off.allow("x") is True, "rps=0 means no limit"
 
     _aio.run(_run())
+
+
+def test_rate_limiter_factory_inprocess() -> None:
+    """⭐ build_rate_limiter با redis_url خالی → InProcessTokenBucket (همان نوع)."""
+    import asyncio as _aio
+    from sales_hub_messaging.config import ApiSettings
+    from sales_hub_messaging.rate_limit import InProcessTokenBucket, build_rate_limiter
+
+    async def _run() -> None:
+        s = ApiSettings(webhook_rate_limit_rps=5, webhook_rate_limit_burst=10)
+        lim = await build_rate_limiter(s)
+        assert isinstance(lim, InProcessTokenBucket), type(lim)
+        assert await lim.allow("k") is True
+        # با redis_url غیرواقعی → fallback به در-فرایندی (نه خطا)
+        s2 = ApiSettings(rate_limit_redis_url="redis://127.0.0.1:1/0")
+        lim2 = await build_rate_limiter(s2)
+        assert isinstance(lim2, InProcessTokenBucket), "redis unreachable → fallback"
+
+    _aio.run(_run())
+
+
+def test_rest_note_dedup_marker() -> None:
+    """⭐ _rest_note_has_marker: تشخیص marker در Subject/Content یادداشت موجود."""
+    from sales_hub_messaging.crm.payamgostar import _rest_note_has_marker
+
+    marker = "STI-abc123"
+    # یادداشت با marker در Subject
+    notes = [{"Subject": "[SHM] ارسال ... [shm:STI-abc123]", "Content": "x"}]
+    assert _rest_note_has_marker(notes, marker) is True
+    # marker در Content
+    notes2 = [{"Subject": "x", "Content": "result ok [shm:STI-abc123] done"}]
+    assert _rest_note_has_marker(notes2, marker) is True
+    # بدون marker
+    notes3 = [{"Subject": "other", "Content": "no match"}]
+    assert _rest_note_has_marker(notes3, marker) is False
+    # لیست خالی / marker خالی
+    assert _rest_note_has_marker([], marker) is False
+    assert _rest_note_has_marker(notes, "") is False
 
 
 def test_renew_lease_sql_shape() -> None:
@@ -508,6 +546,22 @@ def test_renew_lease_sql_shape() -> None:
     src = inspect.getsource(outbox.renew_lease)
     assert "claimed_by = $2" in src, "renew_lease must guard on claimed_by (ownership)"
     assert "status = 'SENDING'" in src, "renew_lease must only renew SENDING rows"
+
+
+def test_metrics_endpoint_and_counters() -> None:
+    """⭐ /metrics route ثبت شده و متریک‌ها قابل increment/expose هستند."""
+    from sales_hub_messaging import metrics as _m
+    from sales_hub_messaging.api.app import build_app
+
+    app = build_app()
+    routes = {getattr(r, "path", "") for r in app.routes}
+    assert "/metrics" in routes, "/metrics route must be registered"
+    # prometheus_client نصب است → enabled و exposition بدنهٔ غیرخالی می‌دهد
+    assert _m.is_enabled() is True, "prometheus_client should be installed"
+    _m.WEBHOOK_RECEIVED.labels(platform="bale").inc()
+    body, ctype = _m.metrics_response()
+    assert isinstance(body, bytes) and b"shm_webhook_received_total" in body
+    assert "text/plain" in ctype
 
 
 if __name__ == "__main__":
@@ -540,4 +594,8 @@ if __name__ == "__main__":
     # ---- round-2 hardening tests ----
     test("webhook token-bucket rate limiter", test_webhook_rate_limiter)
     test("renew_lease ownership guard (SQL shape)", test_renew_lease_sql_shape)
+    # ---- round-3: dedup + distributed rate limit + observability ----
+    test("rate limiter factory (in-process + redis fallback)", test_rate_limiter_factory_inprocess)
+    test("REST note dedup marker detection", test_rest_note_dedup_marker)
+    test("metrics endpoint + prometheus exposition", test_metrics_endpoint_and_counters)
     print("\n=== ALL TESTS PASSED ===")

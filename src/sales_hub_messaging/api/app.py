@@ -112,13 +112,20 @@ def build_app(settings: Settings | None = None) -> FastAPI:
         if not settings.api.internal_token and not _allow_no_auth(settings):
             logger.error(
                 "SHM_API__INTERNAL_TOKEN خالی است و SHM_API__ALLOW_NO_AUTH=true "
-                "نیست؛ همهٔ endpointهای محافظت‌شده 503 برمی‌گردانند."
+                "نیست؛ همهٔ endpointهای محافظت‌شده 503 برمی‌گردند."
             )
         app.state.pool = await db_mod.create_pool(settings.database.url)
+        # ⭐ rate limiter وب‌هوک: در-فرایندی (پیش‌فرض) یا Redis توزیع‌شده اگر
+        # SHM_API__RATE_LIMIT_REDIS_URL تنظیم شده باشد. receive از app.state می‌خواند.
+        from sales_hub_messaging.rate_limit import build_rate_limiter
+        app.state.rate_limiter = await build_rate_limiter(settings.api)
 
     @app.on_event("shutdown")
     async def _shutdown() -> None:
         await app.state.pool.close()
+        closer = getattr(getattr(app.state, "rate_limiter", None), "aclose", None)
+        if closer is not None:
+            await closer()
 
     app.include_router(build_onboarding_router(_LazyPool(app), settings, require_token))
     app.include_router(build_webhook_router(_LazyPool(app), settings))
@@ -134,6 +141,19 @@ def build_app(settings: Settings | None = None) -> FastAPI:
         except Exception:
             logger.warning("healthz: DB ping ناموفق", exc_info=True)
             raise HTTPException(503, "db unavailable") from None
+
+    @app.get("/metrics", tags=["ops"])
+    async def metrics(_requester: Requester = Depends(require_requester)) -> Response:
+        # ⭐ Prometheus exposition. پشت require_token (مثل سایر endpointهای محافظت‌شده)
+        # چون عمق صف و حجم ارسال دادهٔ عملیاتی/تجاری است و نباید عمومی باشد.
+        # اسکراپر توکن را با هدر X-API-Key می‌فرستد.
+        from sales_hub_messaging import metrics as metrics_mod
+        if not metrics_mod.is_enabled():
+            raise HTTPException(
+                503, "prometheus_client نصب نیست؛ pip install prometheus_client"
+            ) from None
+        body, content_type = metrics_mod.metrics_response()
+        return Response(content=body, media_type=content_type)
 
     @app.post("/api/v1/contacts", status_code=201, tags=["contacts"])
     async def register_contact(
