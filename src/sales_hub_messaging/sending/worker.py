@@ -47,6 +47,25 @@ from sales_hub_messaging.tenancy.store import get_bot_username
 logger = logging.getLogger(__name__)
 
 CONTACT_MIN_GAP_S = 2.0
+# ⭐ ضدِ triple-billing (client-side، مستقل از کانال/deploy): اگر همان گیرنده
+# در این پنجره (ثانیه) یک ارسالِ موفق دریافت کرده باشد، آیتم‌های تکراریِ بعدی
+# به همان گیرنده CANCELLED می‌شوند (هیچ کریدیتی مصرف نمی‌شود). این مهاجمِ
+# «۳ POST با idempotency-key تازه → ۳ send_request → ۳ ارسال» را می‌بندد.
+# پنجره کوچک (۵s) انتخاب شده تا ارسال‌های قانونیِ متوالی به یک گیرنده را مسدود
+# نکند، ولی retryهای سریعِ کلاینت (که در چند ثانیه رخ می‌دهند) را جمع کند.
+# محدودیت: per-worker (حافظه‌ای)؛ در deploy چند‌workerه، محافظت جزئی است.
+CONTACT_DEDUP_WINDOW_S = 5.0
+
+
+def within_dedup_window(
+    last_ok: float | None, now: float, *, window: float = CONTACT_DEDUP_WINDOW_S
+) -> bool:
+    """آیا «آخرین ارسالِ موفق به این گیرنده» درون پنجرهٔ کوارد است؟
+
+    تابع خالص (بدون وابستگی به self) تا منطقِ triple-billing را بتوان مستقیم
+    تست کرد بدونِ ساختِ worker کامل. ``last_ok=None`` (هیچ ارسالِ موفقی) → False.
+    """
+    return last_ok is not None and (now - last_ok) < window
 # پنجرهٔ نگه‌داری کش _last_send — ورودی‌های قدیمی‌تر از این مدت هرود می‌شوند
 # تا حافظهٔ worker در کارزارهای بزرگ یا طولانی‌مدت بدون محدود رشد نکند.
 _PACE_PRUNE_S = 3600.0
@@ -131,6 +150,8 @@ class SendWorker:
         self._worker_id = f"send-{id(self):x}"
         self._channel_locks: dict[tuple[str, Channel], asyncio.Lock] = {}
         self._last_send: dict[tuple[str, Channel], float] = {}
+        # ⭐ فقط‌ساخته‌شده در ارسالِ «موفق» (نه در _pace) — مبنای کوارد تکرار.
+        self._last_sent_ok: dict[tuple[str, Channel, str], float] = {}
         self._bot_usernames: dict[tuple[str, Channel], str | None] = {}
         self._stopping = asyncio.Event()
 
@@ -233,6 +254,31 @@ class SendWorker:
             # handle را قبل از _pace decrypt می‌کنیم تا فاصلهٔ ضداسپم per-recipient
             # اعمال شود (CONTACT_MIN_GAP_S بین دو پیام به یک گیرنده).
             handle = security.decrypt(item["handle_encrypted"])
+            # ⭐ کواردِ triple-billing (client-side): اگر همین گیرنده در پنجرهٔ
+            # CONTACT_DEDUP_WINDOW_S یک ارسالِ موفق دریافت کرده، این آیتم تکراری
+            # است (احتمالاً از POST تکراریِ کلاینت با idempotency-key تازه) →
+            # CANCELLED، هیچ کریدیتی مصرف نمی‌شود. قبل از _pace چک می‌کنیم تا
+            # زمانِ pacing روی آیتمِ ردشده هدر نرود. مبنای «موفق» فقط‌ساخته‌شدن در
+            # شاخهٔ ACCEPTED است (نه _pace) → retryِ یک ارسالِ failشده اشتباه رد
+            # نمی‌شود (چون OK ثبت نشده).
+            now_mono = time.monotonic()
+            ck = (tenant_id, channel, handle)
+            last_ok = self._last_sent_ok.get(ck)
+            if within_dedup_window(last_ok, now_mono):
+                logger.info(
+                    "dedup skip ref=%s — گیرنده %.1fs پیش پیام موفق دریافت کرد؛ "
+                    "آیتم تکراری CANCELLED (جلوگیریِ triple-billing).",
+                    item["ref_code"], now_mono - last_ok,
+                )
+                await self._record(
+                    item, started, t0, "CANCELLED",
+                    PermanentSendError(
+                        "duplicate_recipient_cooldown",
+                        "گیرنده در پنجرهٔ اخیر پیام دریافت کرده — ارسال تکراری حذف شد.",
+                    ),
+                    result=None,
+                )
+                return
             await self._pace(tenant_id, channel, adapter, handle)
             caption = item["caption"] or ""
             if needs_start_link(item):
@@ -291,6 +337,15 @@ class SendWorker:
             logger.exception("پردازش غیرمنتظره ref=%s", item["ref_code"])
         else:
             await self._record(item, started, t0, "ACCEPTED", None, result=result)
+            # ⭐ مهرِ «ارسالِ موفق» برای کواردِ triple-billing: آیتم‌های تکراریِ
+            # بعدی به همین گیرنده در پنجرهٔ CONTACT_DEDUP_WINDOW_S رد می‌شوند.
+            # هرود سبک: اگر کش بزرگ شد، ورودی‌های قدیمی حذف می‌شوند.
+            self._last_sent_ok[ck] = time.monotonic()
+            if len(self._last_sent_ok) > 4096:
+                cutoff = time.monotonic() - CONTACT_DEDUP_WINDOW_S
+                stale = [k for k, v in self._last_sent_ok.items() if v < cutoff]
+                for k in stale:
+                    del self._last_sent_ok[k]
 
     async def _on_transient(
         self,

@@ -104,6 +104,51 @@ def test_safir_request_id_idempotency_invariant() -> None:
     assert "safir send_message request_id" in src, "diagnostic log must be present"
 
 
+def test_worker_recipient_dedup_window_logic() -> None:
+    """⭐ کواردِ triple-billing (client-side): within_dedup_window تصمیم می‌گیرد
+    آیا آیتمِ تکراری به همان گیرنده CANCELLED شود. سه حالهٔ حیاتی:
+      ۱) هیچ ارسالِ موفقی (None) → False (ارسال مجاز).
+      ۲) ارسالِ موفق ۲s پیش، درون پنجرهٔ ۵s → True (رد شود، کریدیت نرود).
+      ۳) ارسالِ موفق ۱۰s پیش، بیرونِ پنجره → False (ارسال مجاز)."""
+    from sales_hub_messaging.sending.worker import (
+        CONTACT_DEDUP_WINDOW_S,
+        within_dedup_window,
+    )
+
+    # پنجره باید کوچک باشد تا ارسال‌های قانونیِ متوالی را مسدود نکند
+    assert 1.0 <= CONTACT_DEDUP_WINDOW_S <= 10.0, "window must stay small"
+
+    now = 1000.0
+    # ۱) هیچ ارسالی → مجاز
+    assert within_dedup_window(None, now) is False
+    # ۲) ۲s پیش، درون پنجره → رد
+    assert within_dedup_window(now - 2.0, now) is True
+    # ۳) ۱۰s پیش، بیرون پنجره → مجاز
+    assert within_dedup_window(now - 10.0, now) is False
+    # ۴) لبهٔ دقیقِ پنجره (== window) → مجاز (شرط < سخت‌گیرانه)
+    assert within_dedup_window(now - CONTACT_DEDUP_WINDOW_S, now) is False
+
+
+def test_worker_recipient_dedup_wiring() -> None:
+    """⭐ سیم‌کشیِ کوارد در _process_item: چکِ dedup قبل از _pace (_skip زودهنگام)،
+    و مهرِ _last_sent_ok فقط در شاخهٔ ACCEPTED (موفق)."""
+    import inspect
+    from sales_hub_messaging.sending import worker as w
+
+    src = inspect.getsource(w.SendWorker._process_item)
+    # چکِ dedup قبل از _pace (ترتیب مهم: skip زودهنگام، pacing هدر نرود)
+    assert src.index("within_dedup_window") < src.index("self._pace("), (
+        "dedup check must run BEFORE _pace (early skip)"
+    )
+    # آیتمِ ردشده CANCELLED با کدِ مشخص (قابل grep در لاگ/DB)
+    assert "duplicate_recipient_cooldown" in src
+    # مهرِ موفق فقط در شاخهٔ ACCEPTED (نه در _pace) → retryِ failشده اشتباه رد نشود
+    assert "self._last_sent_ok[ck]" in src
+    # _last_sent_ok در __init__ ساخته می‌شود
+    init_src = inspect.getsource(w.SendWorker.__init__)
+    assert "_last_sent_ok" in init_src, "_last_sent_ok must be initialized"
+
+
 def test_safir_error_data() -> None:
     from sales_hub_messaging.adapters.bale_safir import _error_to_send_error
     from sales_hub_messaging.domain.ports import PermanentSendError, TransientSendError
