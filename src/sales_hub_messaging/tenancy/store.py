@@ -618,7 +618,7 @@ async def upsert_crm_contacts_bulk(
     if not rows:
         return 0
     # ستون به ستون unnest: هر فیلد یک آرایه با طول برابر.
-    cols = list(zip(*rows))  # 11 تاپل از طول N
+    cols = list(zip(*rows, strict=True))  # 11 تاپل از طول N؛ strict گارد correctness
     async with pool.acquire() as conn:
         result = await conn.execute(
             """

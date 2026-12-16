@@ -29,7 +29,8 @@ from typing import Any
 
 import asyncpg
 
-from sales_hub_messaging import metrics as _metrics, security
+from sales_hub_messaging import metrics as _metrics
+from sales_hub_messaging import security
 from sales_hub_messaging.config import Settings
 from sales_hub_messaging.domain.enums import Channel, ErrorClass, ItemStatus
 from sales_hub_messaging.domain.ports import (
@@ -210,7 +211,7 @@ class SendWorker:
                     await outbox.renew_lease(self._pool, sti_id, self._worker_id)
             except asyncio.CancelledError:
                 return
-            except Exception:  # noqa: BLE001 — heartbeat نباید فراخوانی را بشکند
+            except Exception:
                 logger.debug("heartbeat خطا (sti=%s)", sti_id, exc_info=True)
 
         task = asyncio.create_task(_loop())

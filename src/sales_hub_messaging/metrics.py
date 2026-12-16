@@ -46,7 +46,7 @@ except ImportError:  # pragma: no cover — محیط بدون prometheus_client
     class _NoOp:
         """stub ایمن برای Counter/Histogram/Gauge — همهٔ فراخوانی‌ها no-op."""
 
-        def labels(self, *a: Any, **kw: Any) -> "_NoOp":
+        def labels(self, *a: Any, **kw: Any) -> _NoOp:
             return self
 
         def inc(self, *a: Any, **kw: Any) -> None: ...

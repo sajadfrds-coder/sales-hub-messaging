@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
 import logging
 import sys
@@ -25,6 +26,8 @@ from typing import Any
 
 from sales_hub_messaging import security
 from sales_hub_messaging.config import Settings
+
+logger = logging.getLogger(__name__)
 
 
 def _setup_logging(verbose: bool) -> None:
@@ -360,18 +363,16 @@ def _run_async_with_signals(coro: Any) -> None:
     asyncio.set_event_loop(loop)
     task = loop.create_task(coro)
 
-    def _cancel(signum: int, _frame: Any) -> None:  # noqa: ARG001
+    def _cancel(signum: int, _frame: Any) -> None:
         logging.getLogger(__name__).info(
             "سیگنال %s دریافت شد — در حال توقف graceful", signum
         )
         task.cancel()
 
     for sig in (signal.SIGINT, signal.SIGTERM):
-        try:
+        # ویندوز add_signal_handler را پیاده‌سازی نکرده؛ KeyboardInterrupt کفایت می‌کند.
+        with contextlib.suppress(NotImplementedError):
             loop.add_signal_handler(sig, _cancel, sig, None)
-        except NotImplementedError:
-            # ویندوز add_signal_handler را پیاده‌سازی نکرده؛ KeyboardInterrupt کفایت می‌کند.
-            pass
 
     try:
         loop.run_until_complete(task)

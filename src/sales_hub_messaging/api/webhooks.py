@@ -38,6 +38,12 @@ from sales_hub_messaging.tenancy.store import SYSTEM_TENANT_ID
 
 logger = logging.getLogger(__name__)
 
+#: ⭐ رفع باگ RUF006/GC: ``asyncio.create_task`` بدون نگه‌داشتنِ reference قوی
+#: می‌تواند توسط GC در میانهٔ اجرا collect و سایلنت cancel شود → پیام خوش‌آمد
+#: گم می‌شود (بدتر از triple-send). تسک‌ها را اینجا نگه می‌داریم تا با
+#: ``add_done_callback(discard)`` پس از پایان رها شوند.
+_background_tasks: set[asyncio.Task[Any]] = set()
+
 #: کانال‌هایی که Update «تلگرام‌مانند» می‌فرستند و وب‌هوک دارند.
 WEBHOOK_PLATFORMS = (Channel.BALE, Channel.TELEGRAM_BOT)
 
@@ -188,12 +194,15 @@ def build_webhook_router(pool: Any, settings: Settings) -> APIRouter:
         # را dedup کند؛ حتی اگر سه تسک پس‌زمینه ساخته شوند (در شرایط رقابتی
         # نادر)، فقط یک پیام billable می‌رود.
         welcome_key = _welcome_idempotency_key(tenant_id, channel, chat_id, update_key)
-        asyncio.create_task(
+        # ⭐ reference قوی نگه می‌داریم تا GC تسک welcome را سایلنت cancel نکند.
+        task = asyncio.create_task(
             _send_welcome(
                 pool, settings, tenant_id, channel, chat_id, bound,
                 idempotency_key=welcome_key,
             )
         )
+        _background_tasks.add(task)
+        task.add_done_callback(_background_tasks.discard)
         logger.info(
             "webhook start tenant=%s platform=%s ref=%s bound=%s",
             tenant_id[:8],

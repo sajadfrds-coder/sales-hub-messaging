@@ -295,7 +295,9 @@ def build_app(settings: Settings | None = None) -> FastAPI:
         # coll می‌کرد → دو درخواست ادمین برای مستأجران مختلف با同じ هدر، دومین
         # را به‌عنوان «تکراری» اولی برمی‌گرداند. حالا با prefix admin: جدا می‌شود.
         scoped_key = (
-            f"admin:{idempotency_key}" if requester.admin else f"{requester.tenant_id}:{idempotency_key}"
+            f"admin:{idempotency_key}"
+            if requester.admin
+            else f"{requester.tenant_id}:{idempotency_key}"
         )
         try:
             result = await campaign.create_campaign(
