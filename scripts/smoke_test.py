@@ -240,6 +240,12 @@ def test_contact_sync_pace_and_caps() -> None:
     assert cs.HARD_MAX_CONTACTS <= 5000, "max_contacts cap must be sane (anti-DoS)"
     assert cs.HARD_MAX_PAGE_SIZE <= 100, "page_size cap must be sane"
     assert cs.DEFAULT_PACE_S > 0, "must pace between pages (no hammering)"
+    # ⭐ سقف سختِ تعداد صفحه به‌ازای هر فراخوانی (حتی اگر فیلتر سایلنت نادیده گرفته شود)
+    assert hasattr(cs, "HARD_MAX_PAGES_PER_CALL"), "must cap pages per call (anti-burst)"
+    assert 1 <= cs.HARD_MAX_PAGES_PER_CALL <= 20, "page cap must be bounded"
+    inner_src = inspect.getsource(cs.ContactSyncService._sync_inner)
+    assert "HARD_MAX_PAGES_PER_CALL" in inner_src, "sync must enforce page cap"
+    assert "pages_capped" in inner_src, "sync must report page cap in result"
     # sync باید max_contacts/page_size را clamp کند
     src = inspect.getsource(cs.ContactSyncService.sync)
     assert "min(max_contacts, HARD_MAX_CONTACTS)" in src, "sync must clamp max_contacts"

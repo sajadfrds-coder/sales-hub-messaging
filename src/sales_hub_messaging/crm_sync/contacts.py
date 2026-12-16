@@ -46,6 +46,13 @@ DEFAULT_MAX_CONTACTS = 2000
 #: جلوگیری از DoS علیه پیام‌گستر با max_contacts/page_size غول‌پیکر.
 HARD_MAX_CONTACTS = 5000
 HARD_MAX_PAGE_SIZE = 100
+#: ⭐ سقف سختِ تعداد صفحه به‌ازای هر فراخوانیِ سینک — محافظتِ قطعی در برابر
+#: اختلال پیام‌گستر. حتی اگر فیلتر ModifyDate توسط پیام‌گستر **سایلنت نادیده
+#: گرفته شود** (خطا ندهد ولی همهٔ اشخاص را برگرداند) یا max_contacts بزرگ
+#: باشد، هر سینک نهایتاً این تعداد صفحه (×page_size فراخوانی) به پیام‌گستر
+#: می‌زند. کاربر با فراخوانی‌های مکرر، کل مخاطبین را پوشش می‌دهد — بدون
+#: بمبارانِ یک‌باره. ۱۰ صفحه × page_size ۵۰ = ۵۰۰ مخاطب به‌ازای هر فراخوانی.
+HARD_MAX_PAGES_PER_CALL = 10
 #: ⭐ فاصلهٔ حداقل بین هر صفحهٔ find_persons (ثانیه) — برای اینکه سینک،
 #: پیام‌گستر را بمباران نکند (rate pacing). صفر = هم‌چنان تهاجمی.
 DEFAULT_PACE_S = 0.25
@@ -147,6 +154,7 @@ class ContactSyncService:
             watermark = await self._load_watermark(tenant_id)
             queries = self._build_modify_filter(watermark)
             filter_disabled = False
+            capped = False
             page_number = 1
             while upserted < max_contacts:
                 try:
@@ -183,6 +191,16 @@ class ContactSyncService:
                     else:
                         raise
                 pages += 1
+                # ⭐ سقف سختِ صفحه به‌ازای هر فراخوانی — محافظت قطعی در برابر
+                # اختلال پیام‌گستر حتی اگر فیلتر سایلنت نادیده گرفته شود.
+                if pages >= HARD_MAX_PAGES_PER_CALL:
+                    capped = True
+                    logger.info(
+                        "crm sync page-cap reached tenant=%s pages=%s — فراخوانی "
+                        "بعدها ادامه می‌یابد (resumable با watermark/page)",
+                        tenant_id[:8], pages,
+                    )
+                    break
                 if not page.items:
                     break
                 # ⭐ پرفورمنس: به‌جای N+1، کل صفحه را در یک دستور multi-row unnest
@@ -207,8 +225,8 @@ class ContactSyncService:
             raise
         await self._finish_run(run_id, status="DONE", upserted=upserted, pages=pages)
         logger.info(
-            "crm contacts synced tenant=%s upserted=%s pages=%s incremental=%s",
-            tenant_id, upserted, pages, not filter_disabled,
+            "crm contacts synced tenant=%s upserted=%s pages=%s incremental=%s capped=%s",
+            tenant_id, upserted, pages, not filter_disabled, capped,
         )
         return {
             "run_id": str(run_id),
@@ -216,6 +234,7 @@ class ContactSyncService:
             "pages_fetched": pages,
             "max_contacts": max_contacts,
             "incremental": not filter_disabled,
+            "pages_capped": capped,
         }
 
     async def _find_page_with_retry(

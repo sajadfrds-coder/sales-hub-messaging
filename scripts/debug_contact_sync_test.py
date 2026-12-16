@@ -12,11 +12,10 @@ import asyncio
 import sys
 from typing import Any
 
+from sales_hub_messaging.crm.payamgostar_rest import PersonPage
 from sales_hub_messaging.crm_sync import contacts as cs
 from sales_hub_messaging.crm_sync.contacts import ContactSyncService
-from sales_hub_messaging.crm.payamgostar_rest import PersonPage
 from sales_hub_messaging.domain.ports import CrmError
-
 
 # ------------------------------- fakes --------------------------------------
 
@@ -78,7 +77,7 @@ def _patch_upsert(monkey: dict[str, int]) -> None:
         monkey["n"] = monkey.get("n", 0) + len(contacts)
         return len(contacts)
 
-    cs.store.upsert_crm_contacts_bulk = _fake  # noqa: SLF001 — patch for test
+    cs.store.upsert_crm_contacts_bulk = _fake
 
 
 def _person(pid: str) -> dict[str, Any]:
@@ -189,6 +188,31 @@ async def scenario_first_sync_no_watermark() -> None:
     print("  PASS  first sync (no watermark) → full pull, no filter")
 
 
+async def scenario_page_cap_when_filter_silently_ignored() -> None:
+    """سقف سخت صفحه: حتی اگر پیام‌گستر فیلتر را سایلنت نادیده بگیرد (همه را
+    برگرداند)، سینک در HARD_MAX_PAGES_PER_CALL متوقف می‌شود — نه ۴۰ صفحه."""
+    gw = FakeGateway()
+    # شبیه‌سازیِ «فیلتر نادیده گرفته شد»: سرور با وجود queries، ۱۲ صفحهٔ پُر
+    # برمی‌گرداند (بیشتر از سقف ۱۰). persons همه ModifyDate قدیمی دارند.
+    gw.pages = {
+        p: PersonPage(items=[_person(f"p{p}-{i}") for i in range(50)], total=600, page_number=p)
+        for p in range(1, 13)
+    }
+    pool = FakePool(watermark="2026-12-01T00:00:00")  # watermark موجود → فیلتر ارسال می‌شود
+    _patch_upsert({})
+    svc = ContactSyncService(pool, FakeResolver(gw))
+
+    res = await svc._sync_inner("t1", max_contacts=2000, page_size=50, pace_s=0)
+
+    cap = cs.HARD_MAX_PAGES_PER_CALL
+    assert len(gw.calls) == cap, f"must stop at {cap} pages, got {len(gw.calls)}: {gw.calls}"
+    assert res["pages_fetched"] == cap, res
+    assert res["pages_capped"] is True, res
+    # صفحهٔ (cap+1) هرگز فراخوانی نشده
+    assert all(c[0] <= cap for c in gw.calls), gw.calls
+    print(f"  PASS  page-cap: filter silently ignored → stopped at {cap} pages (not 40)")
+
+
 async def main() -> int:
     failures = 0
     for fn in (
@@ -197,6 +221,7 @@ async def main() -> int:
         scenario_fallback_on_filter_rejected,
         scenario_auth_error_no_fallback,
         scenario_first_sync_no_watermark,
+        scenario_page_cap_when_filter_silently_ignored,
     ):
         try:
             await fn()
