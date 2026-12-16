@@ -566,6 +566,29 @@ def test_inbound_update_id_extraction() -> None:
     assert _extract_update_id({"message": {}}, "1") is None
 
 
+def test_send_request_enqueue_batch_validation() -> None:
+    """⭐ بهینه‌سازی N+1: اعتبارسنجی مخاطبینِ مقصد باید batch شود (ANY($1::uuid[]))
+    نه یک fetchrow به‌ازای هر مقصد. همچنین get_request_view نباید SELECT * بزند."""
+    import inspect
+    from sales_hub_messaging.sending import outbox
+
+    create_src = inspect.getsource(outbox.create_send_request)
+    # کوئریِ batch وجود دارد (N+1 → ۱)
+    assert "ANY($1::uuid[])" in create_src, "contact validation must be batched (ANY)"
+    # حلقهٔ per-target fetchrowِ قدیمی حذف شده
+    assert "WHERE id = $1 AND tenant_id = $2" not in create_src, (
+        "per-target fetchrow loop must be gone (was N+1)"
+    )
+    # پیام‌های خطا حفظ شده‌اند (قرارداد API تغییر نکرده)
+    assert "مقصد یافت نشد" in create_src
+    assert "پلتفرم مقصد هم‌خوان نیست" in create_src
+
+    # get_request_view: SELECT * حذف شده، فقط ستون‌های لازم
+    view_src = inspect.getsource(outbox.get_request_view)
+    assert "SELECT * FROM send_requests" not in view_src, "view must not SELECT *"
+    assert "SELECT id, status, created_at FROM send_requests" in view_src
+
+
 def test_seen_inbound_update_sql_shape() -> None:
     """⭐ seen_inbound_update: INSERT ... ON CONFLICT اتمیک برای dedup تحویل تکراری."""
     import inspect

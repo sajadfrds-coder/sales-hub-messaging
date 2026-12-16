@@ -242,17 +242,26 @@ async def create_send_request(
 
         # اعتبارسنجی مقصدها: مالکیت مستأجر + هویت + verified + رضایت فعال
         # (FR-021) — مقصد متعلق به مستأجر دیگر از دید این مستأجر «یافت‌نشده»
-        # است تا شناسه‌های بین مستأجران قابل شمارش/نشت نباشند.
-        for target in targets:
-            contact = await conn.fetchrow(
+        # است تا شناسه‌های بین مستأجران قابل شمارش/نشتی نباشند.
+        # ⭐ بهینه‌سازی (N+1 → ۱): به‌جای T فراخوانیِ fetchrow به‌ازای هر مقصد،
+        # همهٔ مخاطبینِ هدف را در یک کوئری با ANY($1::uuid[]) می‌آوریم و در
+        # Python اعتبارسنجی می‌کنیم. کمپین ۱۰۰تارگتی: ۱۰۰ کوئری → ۱.
+        contact_ids = [t.contact_id for t in targets]
+        if contact_ids:
+            rows = await conn.fetch(
                 """
-                    SELECT platform, status, consent_status
-                    FROM customer_messenger_contacts
-                    WHERE id = $1 AND tenant_id = $2
-                    """,
-                target.contact_id,
+                SELECT id, platform, status, consent_status
+                FROM customer_messenger_contacts
+                WHERE id = ANY($1::uuid[]) AND tenant_id = $2
+                """,
+                contact_ids,
                 tenant_id,
             )
+            contacts_by_id = {str(r["id"]): r for r in rows}
+        else:
+            contacts_by_id = {}
+        for target in targets:
+            contact = contacts_by_id.get(str(target.contact_id))
             if contact is None:
                 raise InvalidTargetError(target.contact_id, "مقصد یافت نشد.")
             if contact["platform"] != target.platform.value:
@@ -753,12 +762,14 @@ async def get_request_view(
     async with pool.acquire() as conn:
         if tenant_id is not None:
             request = await conn.fetchrow(
-                "SELECT * FROM send_requests WHERE id=$1 AND tenant_id=$2",
+                "SELECT id, status, created_at FROM send_requests WHERE id=$1 AND tenant_id=$2",
                 request_id,
                 tenant_id,
             )
         else:
-            request = await conn.fetchrow("SELECT * FROM send_requests WHERE id=$1", request_id)
+            request = await conn.fetchrow(
+                "SELECT id, status, created_at FROM send_requests WHERE id=$1", request_id
+            )
         if request is None:
             return None
         targets = await conn.fetch(
