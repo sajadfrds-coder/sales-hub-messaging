@@ -58,6 +58,25 @@ def new_ref_code() -> str:
     return f"SH-{secrets.token_hex(4).upper()}"
 
 
+def decide_target_status(item_statuses: list[str]) -> str:
+    """وضعیتِ مقصد را از روی وضعیتِ آیتم‌هایش محاسبه می‌کند (تابع خالص، قابل تست).
+
+    ⭐ آیتم‌های CANCELLED (dedup triple-billing / لغو رضایت) از تصمیم خارجند:
+    یک آیتمِ CANCELLED کنار یک ACCEPTED نباید مقصد را FAILED کند. در نسخهٔ
+    قدیمی ``all(ACCEPTED)`` چک می‌شد و با یک CANCELLED شکست می‌خورد → FAILED،
+    در حالی که پیام تحویل شده بود. حالا تصمیم روی آیتم‌های غیرِ CANCELLED
+    گرفته می‌شود؛ اگر همه CANCELLED بودند → CANCELLED.
+    """
+    decidable = [s for s in item_statuses if s != "CANCELLED"]
+    if not decidable:
+        return "CANCELLED"
+    if all(s == "ACCEPTED" for s in decidable):
+        return "COMPLETED"
+    if any(s == "UNKNOWN" for s in decidable):
+        return "UNKNOWN"
+    return "FAILED"
+
+
 # --------------------------------------------------------------------------- contacts
 
 
@@ -625,11 +644,10 @@ async def _maybe_create_crm_sync(
         target_id,
     )
 
-    target_status = (
-        "COMPLETED"
-        if all(i["status"] == "ACCEPTED" for i in items)
-        else ("UNKNOWN" if any(i["status"] == "UNKNOWN" for i in items) else "FAILED")
-    )
+    # ⭐ تصمیمِ status از روی آیتم‌ها — CANCELLEDها خارجند (رفع باگ: یک CANCELLED
+    # کنار ACCEPTED نباید FAILED کند؛ مبنای dedup triple-billing). تابع خالص
+    # ``decide_target_status`` قابل تستِ مستقیم است.
+    target_status = decide_target_status([i["status"] for i in items])
     await conn.execute(
         "UPDATE send_request_targets SET status=$2 WHERE id=$1",
         target_id,
@@ -644,6 +662,9 @@ async def _maybe_create_crm_sync(
     statuses = [t["status"] for t in all_targets]
     if all(s == "COMPLETED" for s in statuses):
         request_status = RequestStatus.COMPLETED.value
+    elif all(s == "CANCELLED" for s in statuses):
+        # همهٔ مقاصد لغو شده‌اند (مثلاً رضایت همه لغو شده) → CANCELLED، نه FAILED.
+        request_status = RequestStatus.CANCELLED.value
     elif any(s == "COMPLETED" for s in statuses):
         request_status = RequestStatus.PARTIAL.value
     elif any(s == "UNKNOWN" for s in statuses) or any(
@@ -745,6 +766,31 @@ async def cancel_items_for_revoked_contacts(
                 seen.add(tid)
                 await _maybe_create_crm_sync(conn, tid)
         return len(affected)
+
+
+async def prune_inbound_update_log(
+    pool: asyncpg.Pool, *, days: int = 7, batch_limit: int = 5000
+) -> int:
+    """هرود دوره‌ای ``inbound_update_log`` (جدول dedup وب‌هوک).
+
+    migration 007 retentionِ ۷ روز را توصیه کرده ولی فقط «اگر pg_cron باشد».
+    بدون آن، این جدول — که روی هر POST وب‌هوک یک ردیف می‌گیرد — بی‌نهایت رشد
+    می‌کند (پررشدترین جدول روی یک باتِ پرترافیک). این تابع با LIMIT بسته‌بندی
+    شده از reaper صدا زده می‌شود تا بدون lock-bloat پاک شود.
+    """
+    async with pool.acquire() as conn:
+        result = await conn.execute(
+            """
+            DELETE FROM inbound_update_log
+            WHERE id IN (
+                SELECT id FROM inbound_update_log
+                WHERE received_at < now() - ($1 || ' days')::interval
+                LIMIT $2
+            )
+            """,
+            days, batch_limit,
+        )
+        return int(result.split()[-1])
 
 
 # ------------------------------------------------------------------------------ reads

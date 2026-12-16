@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import logging
 import secrets
+import uuid
 from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Response, status
@@ -230,7 +231,13 @@ def build_app(settings: Settings | None = None) -> FastAPI:
                     )
                 )
             targets = [
-                outbox.TargetIn(platform=Channel(t["platform"]), contact_id=t["contact_id"])
+                # ⭐ اعتبارسنجی UUID-contact_id اینجا (نه در SQL): ورود غیر-UUID
+                # در نسخهٔ قبلی به ``$1::uuid[]`` می‌رسید و asyncpg.DataError → 500.
+                # حالا ValueError → توسط except پایین → 422.
+                outbox.TargetIn(
+                    platform=Channel(t["platform"]),
+                    contact_id=str(uuid.UUID(str(t["contact_id"]))),
+                )
                 for t in body.get("targets", [])
             ]
         except HTTPException:

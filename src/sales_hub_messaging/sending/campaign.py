@@ -139,7 +139,6 @@ async def route_crm_audience(
         stats.audience_total = len(rows)
 
         # ۲) نقشهٔ «باتِ استارت‌شده» — crm_identity_id → contact_id
-        bot_map: dict[str, str] = {}
         if mode is not RoutingMode.SMS_ONLY:
             bot_rows = await conn.fetch(
                 """
@@ -393,11 +392,17 @@ def parse_campaign_body(body: dict[str, Any]) -> CampaignSpec:
             raw_size = int(f["size_bytes"])
         except (KeyError, TypeError, ValueError) as exc:
             raise ValueError("فایل نامعتبر است (size_bytes)") from exc
+        # ⭐ document_version_id/file_name هم guard شوند (KeyError → 422 نه 500).
+        try:
+            doc_ver = str(f["document_version_id"])
+            file_name = str(f["file_name"])
+        except (KeyError, TypeError) as exc:
+            raise ValueError("فایل نامعتبر است (document_version_id/file_name)") from exc
         files.append(
             outbox.FileIn(
-                document_version_id=str(f["document_version_id"]),
+                document_version_id=doc_ver,
                 storage_key=sk,
-                file_name=str(f["file_name"]),
+                file_name=file_name,
                 size_bytes=max(0, min(raw_size, _MAX_FILE_BYTES)),
             )
         )

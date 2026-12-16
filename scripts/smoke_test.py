@@ -149,6 +149,29 @@ def test_worker_recipient_dedup_wiring() -> None:
     assert "_last_sent_ok" in init_src, "_last_sent_ok must be initialized"
 
 
+def test_decide_target_status_excludes_cancelled() -> None:
+    """⭐ رفع باگِ status (B6): آیتمِ CANCELLED کنار ACCEPTED نباید FAILED کند.
+    این دقیقاً حالتِ کواردِ triple-billing است: آیتمِ اول ACCEPTED (پیام رفت)،
+    آیتمِ دوم CANCELLED (تکراری رد شد) → مقصد باید COMPLETED باشد نه FAILED."""
+    from sales_hub_messaging.sending.outbox import decide_target_status as dts
+
+    # حالتِ اصلیِ باگ: ACCEPTED + CANCELLED → COMPLETED (قبلاً FAILED می‌شد)
+    assert dts(["ACCEPTED", "CANCELLED"]) == "COMPLETED"
+    assert dts(["CANCELLED", "ACCEPTED"]) == "COMPLETED"
+    # همهٔ ACCEPTED → COMPLETED
+    assert dts(["ACCEPTED", "ACCEPTED"]) == "COMPLETED"
+    # یک UNKNOWN → UNKNOWN (حتی با CANCELLED)
+    assert dts(["ACCEPTED", "UNKNOWN", "CANCELLED"]) == "UNKNOWN"
+    # یک FAILED (بدون UNKNOWN) → FAILED
+    assert dts(["ACCEPTED", "FAILED", "CANCELLED"]) == "FAILED"
+    # همه CANCELLED → CANCELLED
+    assert dts(["CANCELLED", "CANCELLED"]) == "CANCELLED"
+    # هیچ آیتمی → CANCELLED (مقصدِ کاملاً لغوشده)
+    assert dts([]) == "CANCELLED"
+    # فقط CANCELLED → CANCELLED
+    assert dts(["CANCELLED"]) == "CANCELLED"
+
+
 def test_safir_error_data() -> None:
     from sales_hub_messaging.adapters.bale_safir import _error_to_send_error
     from sales_hub_messaging.domain.ports import PermanentSendError, TransientSendError

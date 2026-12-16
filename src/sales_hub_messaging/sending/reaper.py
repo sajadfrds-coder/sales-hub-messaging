@@ -20,9 +20,14 @@ async def sweep(
 ) -> dict[str, int]:
     stuck = await outbox.requeue_stuck_items(pool, lease_s)
     cancelled = await outbox.cancel_items_for_revoked_contacts(pool)
-    if stuck or cancelled:
-        logger.warning("reaper: unknown=%s cancelled=%s", stuck, cancelled)
-    return {"unknown": stuck, "cancelled": cancelled}
+    # ⭐ هرودِ inbound_update_log (جدول dedup وب‌هوک) — بدون pg_cron بی‌نهایت رشد
+    # می‌کرد؛ حالا در هر sweep دوره‌ای بسته‌بندی‌شده پاک می‌شود.
+    pruned = await outbox.prune_inbound_update_log(pool)
+    if stuck or cancelled or pruned:
+        logger.warning(
+            "reaper: unknown=%s cancelled=%s pruned_dedup=%s", stuck, cancelled, pruned
+        )
+    return {"unknown": stuck, "cancelled": cancelled, "pruned_dedup": pruned}
 
 
 async def sweep_crm_sync(

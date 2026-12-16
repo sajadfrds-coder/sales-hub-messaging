@@ -108,8 +108,8 @@ class RubikaAdapter(MessagingAdapter, BaseHttpAdapter):
 
         تأیید نهایی (توکن معتبر/نامعتبر) با اولین ارسال probe مشخص می‌شود.
         """
-        if not self._client.base_url:
-            return False, "توکن روبیکا تنظیم نشده است"
+        # base_url همیشه ``{base_url}/{token}`` است و constructor توکنِ خالی را
+        # ValueError می‌کند → این بررسی dead بود (هرگز False نمی‌شد).
         return (
             True,
             "توکن روبیکا ذخیره شد؛ روبیکا متد getMe ندارد — تأیید نهایی با اولین "

@@ -46,7 +46,10 @@ async def _cmd_send_worker(args: argparse.Namespace) -> None:
     settings = Settings()
     security.init(settings.security.master_key)
     pool = await db_mod.create_pool(settings.database)
-    channels = [Channel(c) for c in (args.channels.split(",") if args.channels else [])] or None
+    # ⭐ رفع کرش: ``--channels "bale,"`` یا رشتهٔ خالی/با‌فاصله قبلاً
+    # Channel("") → ValueError می‌داد. اکنون strip + فیلترِ خالی.
+    _parts = [s.strip() for s in (args.channels or "").split(",")]
+    channels = [Channel(c) for c in _parts if c] or None
     try:
         if args.multi_tenant:
             adapters: Any = TenantAdapterRegistry(pool, settings)

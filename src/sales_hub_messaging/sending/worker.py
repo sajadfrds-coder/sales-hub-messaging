@@ -162,11 +162,28 @@ class SendWorker:
             raise RuntimeError("کانال فعالی برای این worker پیکربندی نشده است")
 
         if self._provider._static is not None:
+            # ⭐ رفع کرشِ کلِ worker: در نسخهٔ قبلی اگر start()/health_checkِ
+            # یک کانال (مثلاً TelegramUser با session نامعتبر) استثنا می‌زد،
+            # run_forever کرش می‌کرد و همهٔ کانال‌های سالم (بله/SMS/...) هم
+            # از کار می‌افتادند. اکنون هر کانال جداگانه try می‌شود؛ کانالِ نامناسب
+            # skip می‌شود و بقیه فعال می‌مانند.
+            healthy_channels: list[Channel] = []
             for ch in channels:
-                adapter = await self._provider.get("", ch)
-                await adapter.start()
-                healthy = await adapter.health_check()
-                logger.info("channel=%s health=%s", ch.value, healthy)
+                try:
+                    adapter = await self._provider.get("", ch)
+                    await adapter.start()
+                    ok = await adapter.health_check()
+                except Exception:
+                    logger.exception(
+                        "channel=%s start/health ناموفق — این کانال رد می‌شود "
+                        "(سایر کانال‌ها فعال می‌مانند).", ch.value,
+                    )
+                    continue
+                logger.info("channel=%s health=%s", ch.value, ok)
+                healthy_channels.append(ch)
+            if not healthy_channels:
+                raise RuntimeError("هیچ کانالِ سالمی برای این worker در دسترس نیست")
+            channels = healthy_channels
 
         logger.info(
             "send-worker started channels=%s worker=%s multi_tenant=%s",

@@ -88,8 +88,8 @@ class EitaaAdapter(MessagingAdapter, BaseHttpAdapter):
         برای جلوگیری از مصرف اعتبار، در onboarding فقط ساختار اعتبارنامه چک
         و توضیح صادقانه برگردانده می‌شود؛ تأیید نهایی با اولین ارسال انجام می‌شود.
         """
-        if not self._client.base_url:
-            return False, "توکن ایتا تنظیم نشده است"
+        # base_url همیشه ``{base_url}/{token}`` است و constructor توکنِ خالی را
+        # ValueError می‌کند → این بررسی dead بود (هرگز False نمی‌شد).
         return (
             True,
             "توکن ایتا ذخیره شد؛ ایتا متد getMe ندارد — تأیید نهایی با اولین "
