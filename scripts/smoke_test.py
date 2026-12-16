@@ -86,6 +86,24 @@ def test_to_bale_error() -> None:
     assert isinstance(err, PermanentSendError), "400 should be permanent"
 
 
+def test_safir_request_id_idempotency_invariant() -> None:
+    """⭐ ضد triple-billing: request_id باید = idempotency_key باشد (پایدار بین
+    retryها) تا سفیر تکرار را dedup کند. تغییر آن به UUID تصادفی = چندبرابر
+    صورتحساب (دقیقاً باگ نسخهٔ قدیمی)."""
+    import inspect
+    from sales_hub_messaging.adapters import bale_safir
+
+    src = inspect.getsource(bale_safir.BaleSafirAdapter._send_message)
+    # invariant: request_id از idempotency_key مشتق می‌شود (نه UUID تصادفی)
+    assert "request_id = idempotency_key" in src, (
+        "request_id must equal idempotency_key (anti-triple-billing invariant)"
+    )
+    # fallback فقط وقتی کلید غایب است (probe-only) + هشدار شدید
+    assert "str(uuid4())" in src, "UUID fallback only for missing key (probe)"
+    # لاگ تشخیصی request_id برای بررسی در تولید
+    assert "safir send_message request_id" in src, "diagnostic log must be present"
+
+
 def test_safir_error_data() -> None:
     from sales_hub_messaging.adapters.bale_safir import _error_to_send_error
     from sales_hub_messaging.domain.ports import PermanentSendError, TransientSendError

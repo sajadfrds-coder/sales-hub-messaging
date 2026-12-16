@@ -275,6 +275,15 @@ class BaleSafirAdapter(MessagingAdapter, BaseHttpAdapter):
             )
             request_id = str(uuid4())
         body["request_id"] = request_id
+        # ⭐ تشخیص triple-billing در تولید: request_id را لاگ می‌کنیم تا بررسی شود
+        # آیا retryهای یک آیتم همان request_id را دارند (dedup سفیر فعال → فقط ۱
+        # اعتبار) یا هر بار request_id جدید (کد قدیمی/حفره → چندبرابر صورتحساب).
+        # تطبیق این خط با «retry scheduled ref=...» در worker، ریشه را روشن می‌کند.
+        logger.info(
+            "safir send_message request_id=%s bot_id=%s — retry با همین کلید، "
+            "سفیر تکرار را dedup می‌کند (نباید >۱ اعتبار)",
+            request_id, self._bot_id,
+        )
         try:
             response = await self._post("api/v3/send_message", json=body)
         except _HttpError as exc:
