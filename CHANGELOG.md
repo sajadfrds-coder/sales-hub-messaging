@@ -4,6 +4,44 @@
 قالب بر پایهٔ [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) و
 نسخه‌بندی [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] — 2026-12-17
+
+دور فوق‌سنگین: observability عملیاتی + پشتیبان‌گیری DR + حاکمیت مخزن.
+
+### Added — Observability (دور ۱۲)
+
+- **لاگ JSON ساخت‌یافته**: `SHM_LOG_JSON=1` → هر خط یک JSON (UTC، سطح،
+  logger، msg، فیلدهای extra، traceback) — Loki/ELK-friendly؛ پیش‌فرض همان
+  متن قبلی (صفر ریسک). `SHM_LOG_LEVEL` سطح را کنترل می‌کند.
+- **Correlation ID**: middleware خالص ASGI — `X-Request-ID` ورودی پذیرفته وگرنه
+  تولید؛ در پاسخ echo و در همهٔ لاگ‌های همان درخواست ظاهر می‌شود.
+- **`/readyz`**: آماده‌بندی (DB ping + storage قابل‌نوشتن) با جزئیات اجزا و
+  عمق صف گزارشی؛ 503 = جزء بحرانی ناسالم (برای k8s/NLB probe و runbook).
+- **متریک‌های جدید**: `shm_send_errors_total{channel,error_class}` (taxonomy
+  خرابی ارسال)، `shm_sms_budget_blocked_total{tenant}` (مسدودی بودجهٔ پیامک)،
+  `shm_api_request_duration_seconds{method,path,status}` (تأخیر API؛ مسیرهای
+  ناشناخته تحت `unmatched` تا مهاجم نتواند کاردینالیتی را منفجر کند)،
+  `shm_reaper_sweep_total{action}` (اقدامات جاروی صف).
+- نسخهٔ API از پکیج نصب‌شده خوانده می‌شود (`importlib.metadata`) — دیگر از
+  pyproject جدا نمی‌ماند.
+
+### Added — عملیات و DR (دور ۱۲)
+
+- `scripts/backup.sh` (pg_dump سفارشی + tar storage + نگهداری چرخشی
+  `RETENTION_DAYS`) و `scripts/restore.sh` (تأیید دو مرحله‌ای + migrate
+  خودکار پس از بازیابی) + `make backup` / `make restore`.
+- **docs/RUNBOOK.md**: نقشهٔ سرویس‌ها، پنج سناریوی خرابی با دستور تشخیص
+  واقعی، DR گام‌به‌گام، چرخش کلیدها، فهرست سری‌های Prometheus.
+
+### Added — حاکمیت مخزن (دور ۱۲)
+
+- `dependabot.yml` (pip/actions/docker هفتگی)، قالب PR با چک‌لیست گیت‌ها،
+  `CODEOWNERS`، `.pre-commit-config.yaml` (همان گیت‌های CI روی ماشین توسعه).
+- CI: job امنیتی `pip-audit` (اول non-blocking) + تریگر `workflow_call`؛
+  **release.yml**: پوش تگ `v*` → گیت‌ها + build/push ایمیج نسخه‌دار روی GHCR.
+- `.env.example`: مستندسازی `SHM_LOG_JSON` و `SHM_LOG_LEVEL`.
+- نسخه: 1.0.0 → 1.1.0.
+
 ## [1.0.0] — 2026-12-17
 
 اولین نسخهٔ پایدار. سه دور ممیزی و رفع باگ با تمرکز روی درخواست‌های کاربر

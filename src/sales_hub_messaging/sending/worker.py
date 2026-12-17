@@ -337,6 +337,10 @@ class SendWorker:
                 used = await outbox.smsir_items_sent_today(self._pool, tenant_id)
                 if used >= self._settings.smsir.daily_sms_budget:
                     budget = self._settings.smsir.daily_sms_budget
+                    # ⭐ دور ۱۲: بودجه‌مسدودی پیامک per-tenant قابل مشاهده است.
+                    _metrics.SMS_BUDGET_BLOCKED_TOTAL.labels(
+                        tenant=tenant_id[:8]
+                    ).inc()
                     logger.warning(
                         "sms budget exhausted ref=%s tenant=%s used=%d/%d — "
                         "ارسال به ریست سهمیه موکول شد",
@@ -498,6 +502,12 @@ class SendWorker:
         _metrics.SEND_DURATION.labels(channel=str(item["platform"])).observe(
             max(0.0, time.monotonic() - t0)
         )
+        # ⭐ دور ۱۲: طبقه‌بندی خطا — هر نتیجهٔ غیر-SENT با کلاس خطا شمرده می‌شود
+        # تا taxonomy خرابی (RateLimited/Network/Forbidden/…) روی Grafana دیده شود.
+        if outcome != "SENT":
+            _metrics.SEND_ERRORS_TOTAL.labels(
+                channel=str(item["platform"]), error_class=str(error_class or "unknown")
+            ).inc()
 
     def _backoff_delay(self, attempt_no: int, retry_after_s: int | None) -> float:
         w = self._settings.worker

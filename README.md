@@ -16,10 +16,10 @@
 > — postgres+migrate+api+workers+reaper)، ابزارهای عملیات (`make help`)، دستور
 > `migrate` با جدول tracking و `CHANGELOG.md` کامل.
 
-> **فعال‌سازی CI:** فایل `.github/workflows/ci.yml` آماده است اما پوش فایل‌های
-> workflow به PAT با scope `workflow` نیاز دارد. پس از افزودن scope به توکن:
-> `git add .github && git commit -m "ci: activate workflow" && git push` — یا فایل
-> را از web UI در مسیر بالا بسازید. محتوای آن همین مخزن (گیت‌های کامل) است.
+> **فعال شد (v1.1.0):** workflow روی گیت‌هاب است — تب Actions هر push/PR را
+> می‌گیرد (ruff/compile/pytest/عملکردی روی Python 3.11 و 3.12 + pip-audit).
+> انتشار: پوش تگ `v*` → گیت‌ها + ایمیج نسخه‌دار روی GHCR (`release.yml`).
+> راهنمای عملیات: **[`docs/RUNBOOK.md`](docs/RUNBOOK.md)**
 
 ---
 

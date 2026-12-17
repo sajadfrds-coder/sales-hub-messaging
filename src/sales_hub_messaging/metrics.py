@@ -18,6 +18,12 @@ Grafana/Prometheus موجود می‌رسند.
   * ``shm_webhook_rate_limited_total``        — شمارش رد به‌خاطر rate limit
   * ``shm_crm_note_write_total{result}``      — created / dedup_skipped / error
   * ``shm_outbox_depth{status}`` / ``shm_crm_sync_depth{status}`` — gauge صف
+
+دور ۱۲ (فوق‌سنگین، observability):
+  * ``shm_send_errors_total{channel,error_class}`` — طبقه‌بندی خطای ارسال
+  * ``shm_sms_budget_blocked_total{tenant}`` — توقف به‌خاطر سقف بودجهٔ پیامک
+  * ``shm_api_request_duration_seconds{method,path,status}`` — تأخیر API داخلی
+  * ``shm_reaper_sweep_total{action}`` — اقدامات جاروی صف (unknown/cancelled/pruned)
 """
 
 from __future__ import annotations
@@ -108,6 +114,32 @@ CRM_SYNC_DEPTH = Gauge(
     "عمق صف همگام‌سازی CRM بر اساس وضعیت",
     ["status"],
 ) if _ENABLED else Gauge()  # type: ignore[call-arg]
+
+
+SEND_ERRORS_TOTAL = Counter(
+    f"{_NAMESPACE}_send_errors_total",
+    "خطاهای ارسال بر اساس کانال و طبقهٔ خطا",
+    ["channel", "error_class"],
+) if _ENABLED else Counter()  # type: ignore[call-arg]
+
+SMS_BUDGET_BLOCKED_TOTAL = Counter(
+    f"{_NAMESPACE}_sms_budget_blocked_total",
+    "توقف ارسال پیامک به‌خاطر سقف بودجهٔ روزانه (per-tenant)",
+    ["tenant"],
+) if _ENABLED else Counter()  # type: ignore[call-arg]
+
+API_REQUEST_DURATION = Histogram(
+    f"{_NAMESPACE}_api_request_duration_seconds",
+    "تأخیر درخواست‌های API داخلی (middleware)",
+    ["method", "path", "status"],
+    buckets=(0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0),
+) if _ENABLED else Histogram()  # type: ignore[call-arg]
+
+REAPER_SWEEP_TOTAL = Counter(
+    f"{_NAMESPACE}_reaper_sweep_total",
+    "اقدامات جاروی صف بر اساس نوع",
+    ["action"],
+) if _ENABLED else Counter()  # type: ignore[call-arg]
 
 
 def metrics_response() -> tuple[bytes, str]:

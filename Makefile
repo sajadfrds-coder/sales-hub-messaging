@@ -34,6 +34,13 @@ reaper:          ## جاروی صف (worker_lost/consent/CRM)
 migrate:         ## مایگریشن‌ها با جدول tracking (idempotent)
 	$(PY) -m sales_hub_messaging migrate
 
+# --------------------------------------------------------------- پشتیبان‌گیری (دور ۱۲)
+.PHONY: backup restore
+backup:          ## پشتیبان کامل (pg_dump + storage) — مقصد پیش‌فرض ./backups
+	./scripts/backup.sh
+restore:         ## بازیابی: make restore FILE=backups/pg_....dump [STORAGE=backups/storage_....tar.gz]
+	./scripts/restore.sh $(FILE) $(STORAGE)
+
 # --------------------------------------------------------------- Docker
 .PHONY: docker-up docker-down docker-logs docker-build
 docker-up:       ## استقرار کامل (postgres + migrate + api + workers + reaper)

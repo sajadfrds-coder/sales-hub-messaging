@@ -13,6 +13,7 @@ on:
   push:
     branches: ["**"]
   pull_request:
+  workflow_call:  # release.yml روی تگ، همین گیت‌ها را دوباره اجرا می‌کند
 
 permissions:
   contents: read
@@ -57,3 +58,23 @@ jobs:
 
       - name: Custom smoke runner
         run: python scripts/smoke_test.py
+
+  # ⭐ دور ۱۲: ممیزی CVE وابستگی‌ها — non-blocking تا هشدار واقعی تنظیم شود؛
+  # پس از پاک‌سازی، `continue-on-error` حذف و blocking می‌شود.
+  security:
+    name: dependency audit (pip-audit)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install package + pip-audit
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[api,crm,redis]" pip-audit
+      - name: Audit
+        run: python -m pip_audit --skip-editable

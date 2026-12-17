@@ -31,10 +31,11 @@ logger = logging.getLogger(__name__)
 
 
 def _setup_logging(verbose: bool) -> None:
-    logging.basicConfig(
-        level=logging.DEBUG if verbose else logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s :: %(message)s",
-    )
+    # ⭐ دور ۱۲: لاگ ساخت‌یافته — SHM_LOG_JSON=1 → تک‌خط JSON (Loki/ELK-friendly)
+    # و SHM_LOG_LEVEL سطح را کنترل می‌کند؛ پیش‌فرض همان متن قبلی (بدون ریسک).
+    from sales_hub_messaging.logging_json import setup_logging
+
+    setup_logging(verbose)
 
 
 async def _cmd_send_worker(args: argparse.Namespace) -> None:

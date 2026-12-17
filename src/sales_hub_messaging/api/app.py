@@ -12,26 +12,93 @@ from __future__ import annotations
 import json
 import logging
 import secrets
+import time
 import uuid
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as _pkg_version
+from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Response, status
 
+from sales_hub_messaging import metrics as _metrics
 from sales_hub_messaging import security
 from sales_hub_messaging.api.onboarding import build_onboarding_router
 from sales_hub_messaging.api.webhooks import build_webhook_router
 from sales_hub_messaging.config import Settings
 from sales_hub_messaging.crm_sync import backfill
 from sales_hub_messaging.domain.enums import Channel, ConsentEventType
+from sales_hub_messaging.logging_json import request_id_var
 from sales_hub_messaging.sending import campaign, outbox
 from sales_hub_messaging.tenancy.store import SYSTEM_TENANT_ID, TenantNotFound, authenticate_api_key
 
 logger = logging.getLogger(__name__)
 
 
+def _package_version() -> str:
+    """نسخهٔ پکیج نصب‌شده — منبع واحد حقیقت: pyproject (دور ۱۲)."""
+    try:
+        return _pkg_version("sales-hub-messaging")
+    except PackageNotFoundError:
+        return "0.0.0-dev"
+
+
 def _token_matches(provided: str | None, expected: str) -> bool:
     """مقایسهٔ ثابت‌زمانی توکن برای جلوگیری از timing attack."""
     return bool(provided) and secrets.compare_digest(provided, expected)
+
+
+def _scope_header(scope: dict[str, Any], name: bytes) -> str | None:
+    """خواندن یک هدر از ASGI scope (بدون وابستگی به کلاس Headers)."""
+    for key, value in scope.get("headers") or []:
+        if key == name:
+            return value.decode("latin-1")
+    return None
+
+
+class RequestContextMiddleware:
+    """⭐ دور ۱۲: correlation ID + متریک تأخیر API — middleware خالص ASGI.
+
+    * ``X-Request-ID`` ورودی پذیرفته وگرنه تولید می‌شود؛ در پاسخ echo می‌شود و
+      برای همهٔ لاگ‌های همان درخواست (``request_id_var``) در دسترس است — ردیابی
+      سرتاسری در لاگ ساخت‌یافته بدون جست‌وجوی دستی.
+    * تأخیر هر درخواست در ``shm_api_request_duration_seconds`` ثبت می‌شود؛
+      برچسب مسیر فقط endpointهای شناخته‌شده (محدود و کم‌کاردینالیتی) است؛
+      مسیرهای ناشناخته (۴۰۴ و اسکن) تحت ``unmatched`` تجمیع می‌شوند تا
+      مهاجم با مسیرهای تصادفی نتواند سری‌های Prometheus را منفجر کند.
+    """
+
+    def __init__(self, app: Any) -> None:
+        self._app = app
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self._app(scope, receive, send)
+            return
+        rid = _scope_header(scope, b"x-request-id") or uuid.uuid4().hex[:12]
+        token = request_id_var.set(rid)
+        t0 = time.perf_counter()
+        status_holder = {"status": 500}
+
+        async def _send_wrapper(message: dict[str, Any]) -> None:
+            if message["type"] == "http.response.start":
+                status_holder["status"] = message["status"]
+                headers = list(message.get("headers") or [])
+                headers.append((b"x-request-id", rid.encode("latin-1")))
+                message["headers"] = headers
+            await send(message)
+
+        try:
+            await self._app(scope, receive, _send_wrapper)
+        finally:
+            request_id_var.reset(token)
+            endpoint = getattr(scope.get("endpoint"), "__name__", None)
+            path = endpoint or "unmatched"
+            _metrics.API_REQUEST_DURATION.labels(
+                method=str(scope.get("method", "-")),
+                path=path,
+                status=str(status_holder["status"]),
+            ).observe(max(0.0, time.perf_counter() - t0))
 
 
 class _LazyPool:
@@ -103,11 +170,15 @@ def build_app(settings: Settings | None = None) -> FastAPI:
 
     app = FastAPI(
         title="Sales Hub Messaging — Internal API",
-        version="0.1.0",
+        # ⭐ دور ۱۲: نسخه از پکیج نصب‌شده (importlib.metadata) — دیگر از نسخهٔ
+        # pyproject جدا نمی‌ماند؛ fallback برای اجرای بدون نصب.
+        version=_package_version(),
         docs_url=None,
         redoc_url=None,
     )
     app.state.settings = settings
+    # ⭐ دور ۱۲: correlation ID + متریک تأخیر — خارج‌ترین لایه (روی همهٔ مسیرها).
+    app.add_middleware(RequestContextMiddleware)
 
     @app.on_event("startup")
     async def _startup() -> None:
@@ -143,6 +214,39 @@ def build_app(settings: Settings | None = None) -> FastAPI:
         except Exception:
             logger.warning("healthz: DB ping ناموفق", exc_info=True)
             raise HTTPException(503, "db unavailable") from None
+
+    @app.get("/readyz", tags=["ops"])
+    async def readyz() -> dict[str, Any]:
+        # ⭐ دور ۱۲: آماده‌بندی به‌جای فقط زنده‌بودن — برای k8s/NLB probe و
+        # runbook. اجزای بحرانی: DB (ping) و storage (قابل نوشتن)؛ شکست هر
+        # کدام = 503 (ترافیک به این نهمه نمی‌رود). عمق صف فقط گزارشی است و
+        # در آماده‌بندی دخالت داده نمی‌شود (کندی موقت ≠ ناسالم بودن).
+        checks: dict[str, Any] = {}
+        try:
+            await app.state.pool.execute("SELECT 1")
+            checks["db"] = True
+        except Exception:  # noqa: BLE001 — هر خطایی یعنی DB ناسالم است
+            checks["db"] = False
+        try:
+            root = Path(settings.storage.root)
+            root.mkdir(parents=True, exist_ok=True)
+            probe = root / ".readyz-probe"
+            probe.write_text("ok", encoding="utf-8")
+            probe.unlink()
+            checks["storage"] = True
+        except Exception:  # noqa: BLE001 — هر خطایی یعنی storage ناسالم است
+            checks["storage"] = False
+        try:
+            checks["outbox_pending"] = int(
+                await app.state.pool.fetchval(
+                    "SELECT count(*) FROM outbox_item WHERE status = 'PENDING'"
+                )
+            )
+        except Exception:  # noqa: BLE001 — آماری؛ نباید آماده‌بندی را بشکند
+            checks["outbox_pending"] = None  # آماری؛ حیاتی نیست
+        if not (checks["db"] and checks["storage"]):
+            raise HTTPException(503, detail={"ready": False, **checks})
+        return {"ok": True, **checks}
 
     @app.get("/metrics", tags=["ops"])
     async def metrics(requester: Requester = Depends(require_requester)) -> Response:

@@ -10,6 +10,7 @@ import logging
 
 import asyncpg
 
+from sales_hub_messaging import metrics as _metrics
 from sales_hub_messaging.sending import outbox
 
 logger = logging.getLogger(__name__)
@@ -27,6 +28,12 @@ async def sweep(
         logger.warning(
             "reaper: unknown=%s cancelled=%s pruned_dedup=%s", stuck, cancelled, pruned
         )
+    # ⭐ دور ۱۲: اقدامات reaper روی Prometheus — جاروی صف کورکورانه نیست.
+    for _action, _count in (
+        ("unknown", stuck), ("cancelled", cancelled), ("pruned_dedup", pruned)
+    ):
+        if _count:
+            _metrics.REAPER_SWEEP_TOTAL.labels(action=_action).inc(_count)
     return {"unknown": stuck, "cancelled": cancelled, "pruned_dedup": pruned}
 
 

@@ -1631,9 +1631,143 @@ def test_migrate_command_wiring() -> None:
     import tomllib
 
     pyproject = tomllib.loads(_pl.Path("pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "1.0.0"
+    assert pyproject["project"]["version"] == "1.1.0"  # دور ۱۲
     changelog = _pl.Path("CHANGELOG.md").read_text(encoding="utf-8")
     assert "## [1.0.0]" in changelog and "CRM_NOTE_REJECTED".lower() in changelog.lower()
+
+
+
+def test_json_logging_formatter() -> None:
+    """⭐ دور ۱۲: لاگ JSON — تک‌خط، UTC، request_id، extra merge، exc_info."""
+    import json as _json
+    import logging as _logging
+
+    from sales_hub_messaging.logging_json import (
+        JsonFormatter,
+        request_id_var,
+        setup_logging,
+    )
+
+    fmt = JsonFormatter()
+    request_id_var.set("rid-42")
+    rec = _logging.LogRecord(
+        "demo", _logging.WARNING, "p", 1, "پیام فارسی %s", ("ok",), None
+    )
+    rec.tenant = "acme"
+    line = fmt.format(rec)
+    d = _json.loads(line)  # باید تک‌خط JSON معتبر باشد
+    assert d["request_id"] == "rid-42" and d["tenant"] == "acme"
+    assert "پیام فارسی ok" in d["msg"] and d["level"] == "WARNING"
+    assert d["ts"].endswith("Z") or "+" in d["ts"] or d["ts"].endswith("000") or "T" in d["ts"]
+    rec_exc = _logging.LogRecord(
+        "demo", _logging.ERROR, "p", 1, "boom", (), ValueError("x")
+    )
+    d2 = _json.loads(fmt.format(rec_exc))
+    assert "ValueError" in d2["exc_info"]
+    # setup_logging بدون JSON رفتار متن قبلی (handler با Formatter متنی)
+    setup_logging(verbose=False, json_enabled=False)
+    root = _logging.getLogger()
+    assert root.handlers and not isinstance(
+        root.handlers[0].formatter, JsonFormatter
+    )
+    setup_logging(verbose=False, json_enabled=True)  # بازگرداندن
+
+
+def test_api_middleware_and_readyz() -> None:
+    """⭐ دور ۱۲: middleware درخواست (rid+متریک) و endpoint /readyz."""
+    import inspect
+    import os
+
+    os.environ.setdefault("SHM_API__ALLOW_NO_AUTH", "true")
+    from sales_hub_messaging.api.app import (
+        RequestContextMiddleware,
+        _package_version,
+        build_app,
+    )
+    from sales_hub_messaging.config import Settings
+
+    app = build_app(Settings())
+    paths = {r.path for r in app.routes}
+    assert "/readyz" in paths and "/healthz" in paths
+    assert any(m.cls is RequestContextMiddleware for m in app.user_middleware)
+    src = inspect.getsource(RequestContextMiddleware)
+    assert "x-request-id" in src and "unmatched" in src
+    assert "API_REQUEST_DURATION" in src
+    assert _package_version() == "1.1.0"  # نسخهٔ پویا از pyproject نصب‌شده
+
+
+def test_metrics_v2_wiring() -> None:
+    """⭐ دور ۱۲: چهار سنجهٔ جدید + سیم‌کشی worker/reaper."""
+    import inspect
+
+    from sales_hub_messaging import metrics as m
+
+    for name in (
+        "SEND_ERRORS_TOTAL",
+        "SMS_BUDGET_BLOCKED_TOTAL",
+        "API_REQUEST_DURATION",
+        "REAPER_SWEEP_TOTAL",
+    ):
+        assert hasattr(m, name), name
+    worker_src = inspect.getsource(
+        __import__("sales_hub_messaging.sending.worker", fromlist=["x"])
+    )
+    assert "SEND_ERRORS_TOTAL" in worker_src
+    assert "SMS_BUDGET_BLOCKED_TOTAL" in worker_src
+    reaper_src = inspect.getsource(
+        __import__("sales_hub_messaging.sending.reaper", fromlist=["x"])
+    )
+    assert "REAPER_SWEEP_TOTAL" in reaper_src
+
+
+def test_backup_restore_scripts() -> None:
+    """⭐ دور ۱۲: اسکریپت‌های DR — pg_dump سفارشی، تأیید بازیابی، retention."""
+    import pathlib as _pl
+
+    b = _pl.Path("scripts/backup.sh").read_text(encoding="utf-8")
+    r = _pl.Path("scripts/restore.sh").read_text(encoding="utf-8")
+    assert "pg_dump --format=custom" in b and "RETENTION_DAYS" in b
+    assert "SHM_DATABASE__URL" in b and "tar -czf" in b
+    assert "pg_restore --clean" in r and "read -r -p" in r  # تأیید دو مرحله‌ای
+    assert os.access("scripts/backup.sh", os.X_OK) and os.access(
+        "scripts/restore.sh", os.X_OK
+    )
+    make_src = _pl.Path("Makefile").read_text(encoding="utf-8")
+    assert "backup:" in make_src and "restore:" in make_src
+    assert "docker-up:" in make_src  # رگرسیون ویرایش قبلی
+
+
+def test_governance_files() -> None:
+    """⭐ دور ۱۲: dependabot + قالب PR + CODEOWNERS + pre-commit."""
+    import pathlib as _pl
+
+    assert "interval: \"weekly\"" in _pl.Path(".github/dependabot.yml").read_text(
+        encoding="utf-8"
+    )
+    assert "docker" in _pl.Path(".github/dependabot.yml").read_text(encoding="utf-8")
+    pr = _pl.Path(".github/PULL_REQUEST_TEMPLATE.md").read_text(encoding="utf-8")
+    assert "چک‌لیست گیت‌ها" in pr and "make test" in pr
+    assert "@sajadfrds-coder" in _pl.Path(".github/CODEOWNERS").read_text(encoding="utf-8")
+    pc = _pl.Path(".pre-commit-config.yaml").read_text(encoding="utf-8")
+    assert "ruff" in pc and "check-yaml" in pc
+
+
+def test_release_pipeline() -> None:
+    """⭐ دور ۱۲: release تگ v* → گیت‌ها + GHCR؛ ci با workflow_call + pip-audit."""
+    import pathlib as _pl
+
+    rel = _pl.Path(".github/workflows/release.yml").read_text(encoding="utf-8")
+    assert "tags: [\"v*\"]" in rel and "ghcr.io" in rel
+    assert "packages: write" in rel and "./.github/workflows/ci.yml" in rel
+    ci = _pl.Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
+    assert "workflow_call:" in ci and "pip_audit" in ci
+    import tomllib as _tl
+
+    pyproject = _tl.loads(_pl.Path("pyproject.toml").read_text(encoding="utf-8"))
+    assert pyproject["project"]["version"] == "1.1.0"
+    envx = _pl.Path(".env.example").read_text(encoding="utf-8")
+    assert "SHM_LOG_JSON" in envx and "SHM_LOG_LEVEL" in envx
+    assert "## [1.1.0]" in _pl.Path("CHANGELOG.md").read_text(encoding="utf-8")
 
 
 if __name__ == "__main__":
@@ -1722,4 +1856,11 @@ if __name__ == "__main__":
     test("compose full-stack ordering (migrate→services)", test_compose_full_stack)
     test("Makefile ops targets", test_makefile_ops)
     test("migrate command + version 1.0.0 + changelog", test_migrate_command_wiring)
+    # ---- round-12: فوق‌سنگین (observability/DR/governance/release) ----
+    test("JSON logging formatter (+request_id/extra/exc)", test_json_logging_formatter)
+    test("API middleware + /readyz + dynamic version", test_api_middleware_and_readyz)
+    test("metrics v2 wiring (worker+reaper)", test_metrics_v2_wiring)
+    test("backup/restore DR scripts + Makefile", test_backup_restore_scripts)
+    test("governance (dependabot/PR/OWNERS/pre-commit)", test_governance_files)
+    test("release pipeline (GHCR) + ci workflow_call", test_release_pipeline)
     print("\n=== ALL TESTS PASSED ===")
