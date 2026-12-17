@@ -1,0 +1,59 @@
+# CI — Sales Hub Messaging
+#
+# ⭐ حرفه‌ای‌سازی (دور ۴): هر push/PR بدون عبور از همهٔ گیت‌ها merge نمی‌شود:
+#   1. lint        — ruff روی src/ (گیت پروژه؛ scripts/ مستثنی به‌صورت تاریخی)
+#   2. compile     — compileall کل بسته (خطای Syntax پیش از تست)
+#   3. unit        — pytest روی مجموعهٔ smoke_test (۷۱+ تست)
+#   4. functional  — آزمون عملکردی debug_contact_sync_test
+#   5. runner      — runner سفارشی smoke_test (مثل pytest اجرای کامل)
+# بدون نیاز به سرویس خارجی: همهٔ تست‌ها structural/بسته‌اند (بدون DB واقعی).
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: py${{ matrix.python-version }} — gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+    env:
+      # کلید master ثابت فقط برای تست (مقدار امن؛ تولیدی نیست)
+      SHM_SECURITY__MASTER_KEY: "ZmDfcTF7_60GrrY167zsiPd67pEvs0aGOv2oasOM1Pg="
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Install package (+ extras used by tests)
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[api,crm,redis,dev]"
+
+      - name: Lint (ruff — src/)
+        run: python -m ruff check src/
+
+      - name: Compile (bytecode gate)
+        run: python -m compileall -q src/ scripts/
+
+      - name: Unit tests (pytest)
+        run: python -m pytest scripts/smoke_test.py -q
+
+      - name: Functional tests
+        run: python scripts/debug_contact_sync_test.py
+
+      - name: Custom smoke runner
+        run: python scripts/smoke_test.py
