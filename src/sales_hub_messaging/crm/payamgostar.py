@@ -96,12 +96,21 @@ class PayamgostarCrmGateway(CrmGateway):
         content: str,
         crm_object_type_code: str | None = None,
         dedup_marker: str | None = None,
+        dedup_probe: bool = True,
     ) -> str | None:
         """ثبت سابقه (یادداشت) روی پروندهٔ هویت مشتری در پیام‌گستر.
 
         ``dedup_marker``: چون هم REST و هم SOAP ممکن است timeout بدهند درحالی‌که
         سابقه «ثبت شده» است، نشانهٔ یکتا در انتهای Subject قرار می‌گیرد تا
         retryها سابقهٔ تکراری را قابل تشخیص بدهند.
+
+        ⭐ ``dedup_probe`` (رفع کله‌زنی پیام‌گستر در backfill): استعلامِ
+        ``find_notes`` قبل از ثبت فقط وقتی معنا دارد که تلاش قبلی «مبهم» بوده
+        (timeout/worker_lost) — یعنی attempt > 1. اولین تلاش هر ردیف marker
+        یکتای خودش را دارد و نمی‌تواند تکراری باشد؛ پس probe روی آن فقط یک
+        فراخوانی اضافه به ازای هر سابقه است که انتقال سوابق هزارردیفی را
+        کند و سرور CRM را درگیر می‌کرد. worker این پرچم را از
+        ``attempt_count > 1`` پر می‌کند.
 
         ⭐ مهر ایمنی: اگر ``write_back_enabled=False`` باشد، این متد هیچ‌چیز در
         پیام‌گستر نمی‌نویسد و ``None`` برمی‌گرداند — حتی اگر Worker یا کد دیگر
@@ -121,10 +130,11 @@ class PayamgostarCrmGateway(CrmGateway):
 
         rest = self._rest
         if rest is not None and self._note_mode != "soap":
-            # ⭐ dedup پیش از ثبت REST: اگر سابقه‌ای با همین marker از قبل وجود
-            # داشت (مثلاً بعد از timeout که ثبت موفق بوده ولی پاسخ نرسیده)، از
+            # ⭐ dedup پیش از ثبت REST: فقط روی تلاش‌های دوم به بعد (پس از یک
+            # تلاشِ مبهم) — اگر سابقه‌ای با همین marker از قبل وجود داشت
+            # (مثلاً بعد از timeout که ثبت موفق بوده ولی پاسخ نرسیده)، از
             # ثبت تکراری صرف‌نظر می‌شود — همان گاردی که SOAP با GetBusinessNote دارد.
-            if dedup_marker:
+            if dedup_marker and dedup_probe:
                 try:
                     existing = await rest.find_notes_for_identity(identity_id)
                 except Exception:  # noqa: BLE001 — استعلام dedup نباید ثبت را بشکند

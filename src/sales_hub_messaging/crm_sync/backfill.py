@@ -53,15 +53,22 @@ async def enqueue_outbound_history(
     # آیتم‌های همهٔ مقاصدِ بچ در «یک» کوئری (بدون N+1) و گروه‌بندی در حافظه.
     items_by_target = await _fetch_items_grouped(pool, [t["target_id"] for t in targets])
     inserted = 0
+    skipped = 0
     async with pool.acquire() as conn:
         for t in targets:
+            items = items_by_target.get(str(t["target_id"]), [])
+            # ⭐ گارد سابقهٔ خالی: نه متن و نه فایل — یادداشت خالی در پروندهٔ
+            # مشتری فقط نویز است و کارشناس را گیج می‌کند.
+            if not (t["caption"] or t["message_text"]) and not items:
+                skipped += 1
+                continue
             payload = outbox.crm_activity_payload(
                 platform=t["platform"],
                 result=t["status"],
                 message_text=t["caption"] or t["message_text"] or "",
                 created_by=t["created_by"],
                 crm_opportunity_id=t["crm_opportunity_id"],
-                items=items_by_target.get(str(t["target_id"]), []),
+                items=items,
             )
             ok = await outbox.enqueue_crm_sync_row(
                 conn,
@@ -74,8 +81,8 @@ async def enqueue_outbound_history(
             if ok:
                 inserted += 1
     logger.info(
-        "backfill: سوابق خروجی بله → صف CRM tenant=%s days=%s new=%s scanned=%s",
-        tenant_id[:8], days, inserted, len(targets),
+        "backfill: سوابق خروجی → صف CRM tenant=%s days=%s new=%s scanned=%s skipped_empty=%s",
+        tenant_id[:8], days, inserted, len(targets), skipped,
     )
     return inserted
 
@@ -152,6 +159,7 @@ async def _fetch_outbound_history(
             WHERE r.tenant_id = $1
               AND t.platform = ANY($2)
               AND t.status IN ('COMPLETED', 'UNKNOWN')
+              AND c.crm_identity_id IS NOT NULL
               AND t.created_at >= now() - ($3 || ' days')::interval
               AND NOT EXISTS (
                     SELECT 1 FROM crm_activity_sync cas
@@ -240,3 +248,40 @@ def _iso(dt: datetime | None) -> str:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=UTC)
     return dt.isoformat()
+
+
+async def enqueue_history_until_drained(
+    pool: asyncpg.Pool,
+    tenant_id: str,
+    *,
+    days: int = 30,
+    sync_channels: frozenset[str] = outbox.DEFAULT_SYNC_CHANNELS,
+    batch_limit: int = 500,
+) -> dict[str, int]:
+    """انتقال سوابق تا تخلیهٔ کامل — بچ‌به‌بچ تا وقتی چیزی جدید صف نشود.
+
+    ⭐ رفع مشکل UX «backfill فقط ۵۰۰ ردیف می‌برد»: هر اجرا سقف بچ دارد؛ اکنون
+    حلقه تا وقتی هر دو کوئری ۰ ردیف جدید برگردانند ادامه می‌دهد (هر اجرا
+    idempotent است؛ ردیف‌های تکراری دفع می‌شوند) و خلاصهٔ کامل برمی‌گردد.
+    سقف امن: حداکثر ۱۰۰ دور (۵۰۰×۱۰۰ = ۵۰هزار سابقه در هر فراخوانی) تا حلقهٔ
+    بی‌پایانِ ناشی از باگ نشود.
+    """
+    total_out = 0
+    total_start = 0
+    for _round in range(100):
+        n_out = await enqueue_outbound_history(
+            pool, tenant_id, days=days, sync_channels=sync_channels, batch_limit=batch_limit
+        )
+        n_start = await enqueue_start_history(
+            pool, tenant_id, days=days, sync_channels=sync_channels, batch_limit=batch_limit
+        )
+        total_out += n_out
+        total_start += n_start
+        if n_out == 0 and n_start == 0:
+            return {"outbound": total_out, "starts": total_start, "drained": True}
+    logger.warning(
+        "backfill: سقف ۱۰۰ دور در until-drained — تاریخچه بسیار بزرگ است؛ "
+        "دوباره اجرا کنید (ادامهٔ همان‌جا) tenant=%s out=%s starts=%s",
+        tenant_id[:8], total_out, total_start,
+    )
+    return {"outbound": total_out, "starts": total_start, "drained": False}

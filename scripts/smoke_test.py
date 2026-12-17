@@ -1372,6 +1372,198 @@ def test_bulk_upsert_contacts() -> None:
     assert "ON CONFLICT" in src, "bulk upsert must be idempotent"
 
 
+# ---- round-10 tests: پیام‌گستر + اعتبار پیامک ----
+
+
+def test_crm_note_envelope_rejected() -> None:
+    """⭐ حفرهٔ سینک (critical): پیام‌گستر خطای منطقی را با HTTP 200 +
+    ``{"Success": false, "Message": …}`` برمی‌گرداند — نسخهٔ قبلی آن را
+    «موفق» می‌شمرد و ردیف صف SYNCED می‌شد درحالی‌که سابقه ثبت نشده بود
+    (از دست رفتن بی‌صدای داده). اکنون رد شدن صریح = CrmError قطعی."""
+    import httpx
+
+    from sales_hub_messaging.crm.payamgostar_rest import PayamgostarRestClient
+    from sales_hub_messaging.domain.ports import CrmError
+
+    client = PayamgostarRestClient(
+        base_url="https://crm.example.ir", username="u", password="p"
+    )
+
+    async def _fake_request(method, path, *, json_body=None, passthrough=()):
+        return httpx.Response(
+            200,
+            json={"Success": False, "Message": "identity not found"},
+            request=httpx.Request("POST", "https://crm.example.ir/x"),
+        )
+
+    client._request = _fake_request  # noqa: SLF001 — تست مستقیم
+    try:
+        import asyncio
+
+        asyncio.run(
+            client.create_note(
+                identity_id="ID-1", subject="s", content="c", crm_object_type_code=""
+            )
+        )
+    except CrmError as exc:
+        assert exc.code == "crm_note_rejected", exc.code
+        assert not exc.transient, "پاکت رد شدن قطعی است — retry بی‌فایده"
+        assert "identity not found" in str(exc)
+    else:
+        raise AssertionError("Success:false must raise CrmError, not succeed")
+    # و موفقیت واقعی (200 + CrmId) همچنان موفق است
+    async def _fake_ok(method, path, *, json_body=None, passthrough=()):
+        return httpx.Response(
+            200, json={"CrmId": "NOTE-9"},
+            request=httpx.Request("POST", "https://crm.example.ir/x"),
+        )
+
+    client._request = _fake_ok  # noqa: SLF001
+    note_id = asyncio.run(
+        client.create_note(
+            identity_id="ID-1", subject="s", content="c", crm_object_type_code=""
+        )
+    )
+    assert note_id == "NOTE-9"
+
+
+def test_dedup_probe_only_on_retry() -> None:
+    """⭐ رفع کله‌زنی پیام‌گستر: استعلام find_notes فقط روی تلاش دوم به بعد —
+    اولین تلاش marker یکتا دارد و نمی‌تواند تکراری باشد."""
+    import asyncio
+    import inspect
+
+    from sales_hub_messaging.crm_sync import worker as crm_worker_mod
+
+    from sales_hub_messaging.config import CrmSettings
+    from sales_hub_messaging.crm.payamgostar import PayamgostarCrmGateway
+
+    settings = CrmSettings(
+        base_url="https://crm.example.ir", username="u", password="p",
+        write_back_enabled=True,
+    )
+    gw = PayamgostarCrmGateway(settings)
+
+    calls = {"probe": 0, "create": 0}
+
+    class _FakeRest:
+        async def find_notes_for_identity(self, identity_id):
+            calls["probe"] += 1
+            return []
+
+        async def create_note(self, *, identity_id, subject, content, crm_object_type_code):
+            calls["create"] += 1
+            return "NOTE-1"
+
+    gw._rest = _FakeRest()  # noqa: SLF001 — تست مستقیم
+    asyncio.run(
+        gw.save_business_note(
+            identity_id="ID-1", subject="s", content="c",
+            dedup_marker="target:abc", dedup_probe=False,
+        )
+    )
+    assert calls == {"probe": 0, "create": 1}, "اولین تلاش: بدون probe"
+    asyncio.run(
+        gw.save_business_note(
+            identity_id="ID-1", subject="s", content="c",
+            dedup_marker="target:abc", dedup_probe=True,
+        )
+    )
+    assert calls["probe"] == 1, "تلاش دوم (بعد از تلاش مبهم): با probe"
+    # worker پرچم را از attempt_count می‌سازد
+    src = inspect.getsource(crm_worker_mod.CrmSyncWorker._drain)
+    assert "dedup_probe" in src and "attempt_count" in src
+
+
+def test_backfill_identity_guard() -> None:
+    """⭐ backfill: فیلتر identity خالی (طوفان NEEDS_REVIEW با identity='None')
+    + گارد سابقهٔ خالی + حلقهٔ تا-تخلیه."""
+    import inspect
+
+    from sales_hub_messaging.crm_sync import backfill as backfill_mod
+
+    src = inspect.getsource(backfill_mod._fetch_outbound_history)
+    assert "c.crm_identity_id IS NOT NULL" in src
+    drained = inspect.getsource(backfill_mod.enqueue_history_until_drained)
+    assert "enqueue_outbound_history" in drained and "enqueue_start_history" in drained
+    assert "range(100)" in drained, "سقف امن دورها — بدون حلقهٔ بی‌پایان"
+    empty = inspect.getsource(backfill_mod.enqueue_outbound_history)
+    assert "skipped" in empty, "سابقهٔ خالی (بدون متن و فایل) skip می‌شود"
+
+
+def test_sms_credit_parts_and_caption() -> None:
+    """⭐ کنترل اعتبار: برآورد پارت فارسی (UCS-2) و کوتاه‌سازیِ کپشن با حفظ
+    کد پیگیری — پیام فارسی ۶۷ کاراکتر/پارت است؛ متن بلند تا ۱۴ پارت
+    می‌سوخت."""
+    from sales_hub_messaging.adapters.smsir import fit_sms_caption, sms_parts
+
+    assert sms_parts("") == 0
+    assert sms_parts("hello world") == 1
+    assert sms_parts("a" * 200) == 2  # GSM-7: 160 + 40
+    fa = "سلام این یک متن فارسی برای تست است " * 10  # ~350 کاراکتر فارسی
+    parts = sms_parts(fa)
+    assert parts >= 6, f"متن فارسی بلند باید چندپارت باشد: {parts}"
+    caption = f"{fa}\n(کد پیگیری: SH-AB12CD34)"
+    fitted = fit_sms_caption(caption, max_parts=3)
+    assert sms_parts(fitted) <= 3, "کپشن باید در سقف پارت جا شود"
+    assert "(کد پیگیری: SH-AB12CD34)" in fitted, "کد پیگیری هرگز حذف نمی‌شود"
+    assert fitted.endswith(")")
+    # بدون سقف (0) دست‌نخورده
+    assert fit_sms_caption(caption, max_parts=0) == caption
+    # داخل سقف دست‌نخورده
+    short = "سلام\n(کد پیگیری: SH-AB12CD34)"
+    assert fit_sms_caption(short, max_parts=3) == short
+
+
+def test_sms_budget_gate_wiring() -> None:
+    """⭐ گیت بودجهٔ روزانهٔ پیامک در worker — با schedule_retry مستقیم (نه
+    _on_transient) تا attempt نسوزد و آیتم تا ریست سهمیه زنده بماند."""
+    import inspect
+
+    from sales_hub_messaging.sending import (
+        campaign as campaign_mod,
+        outbox as outbox_mod,
+        worker as send_worker_mod,
+    )
+
+    src = inspect.getsource(send_worker_mod.SendWorker._process_item)
+    assert "sms_budget_exhausted" in src
+    assert "daily_sms_budget" in src
+    assert "smsir_items_sent_today" in src
+    # خارج از شاخهٔ _on_transient: مستقیم schedule_retry + return
+    gate = src.split("daily_sms_budget > 0", 1)[1].split("return", 1)[0]
+    assert "schedule_retry" in gate
+    assert "_on_transient" not in gate
+    assert "self._last_send[" in gate, "bucket پیامک مستأجر متوقف می‌شود"
+    # شمارندهٔ بودجه در outbox
+    counter = inspect.getsource(outbox_mod.smsir_items_sent_today)
+    assert "date_trunc('day', now())" in counter
+    assert "platform = 'smsir'" in counter
+    # برآورد اعتبار در کمپین (dry-run و واقعی)
+    camp = inspect.getsource(campaign_mod.create_campaign)
+    assert "estimated_sms_credits" in camp and "fit_sms_caption" in camp
+    # سقف پارت روی کپشن مقصدهای smsir هنگام ساخت صف
+    create = inspect.getsource(outbox_mod.create_send_request)
+    assert "fit_sms_caption" in create and "Channel.SMSIR" in create
+    # پیکربندی
+    from sales_hub_messaging.config import Settings
+
+    s = Settings()
+    assert s.smsir.max_parts == 3 and s.smsir.daily_sms_budget == 0
+
+
+def test_queue_health_v2() -> None:
+    """⭐ سلامت صف: stuck_syncing (worker کرش‌کرده) + سن قدیمی‌ترین PENDING —
+    «ناهماهنگی» دیگر بی‌توضیح نمی‌ماند."""
+    import inspect
+
+    from sales_hub_messaging.api import app as app_mod
+
+    src = inspect.getsource(app_mod)
+    assert "stuck_syncing" in src and "SYNCING'" in src
+    assert "oldest_pending_age_s" in src
+
+
 if __name__ == "__main__":
     print("=== Sales Hub Messaging — Smoke Test ===\n")
     test("normalize_phone (Persian/Arabic/landline)", test_normalize_phone)
@@ -1445,4 +1637,11 @@ if __name__ == "__main__":
     # (تست‌های سینک سابقه بالا در بلاک round-8 ثبت شده‌اند)
     test("perf: httpx limits + http2", test_httpx_pool_tuned)
     test("perf: bulk contact upsert (unnest)", test_bulk_upsert_contacts)
+    # ---- round-10: پیام‌گستر + اعتبار پیامک (سینک درست، اعتبار کنترل‌شده) ----
+    test("create_note rejects Success:false envelope (no fake SYNCED)", test_crm_note_envelope_rejected)
+    test("dedup probe only on ambiguous retries (attempt>1)", test_dedup_probe_only_on_retry)
+    test("backfill identity guard + until-drained", test_backfill_identity_guard)
+    test("sms credit: parts estimator + tracking-safe caption cap", test_sms_credit_parts_and_caption)
+    test("sms budget gate + campaign estimate wiring", test_sms_budget_gate_wiring)
+    test("queue health v2 (stuck_syncing + oldest age)", test_queue_health_v2)
     print("\n=== ALL TESTS PASSED ===")

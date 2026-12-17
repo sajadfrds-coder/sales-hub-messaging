@@ -109,6 +109,44 @@ def classify_delivery(response: dict[str, Any]) -> tuple[str, str]:
     return DeliveryStatus.UNKNOWN, f"مقدار وضعیت شناخته‌نشده: {raw}"
 
 
+# ------------------------------------------------------------- credit control
+
+
+def sms_parts(text: str) -> int:
+    """تعداد پارت (کسر اعتبار) یک متن پیامک.
+
+    * لاتین/GSM-7: پارت اول ۱۶۰ کاراکتر، پارت‌های بعدی ۱۵۳ (فضای UDH).
+    * فارسی/یونیکد (UCS-2): پارت اول ۷۰، بعدی ۶۷ — یعنی متن فارسیِ ۲۰۰ کاراکتری
+      **۳ پارت = ۳ برابر کسر اعتبار** است؛ همان چیزی که کاربران غافلگیر می‌کند.
+    تقریبِ محافظه‌کارانه: هر کاراکتر غیر-ASCII → UCS-2 (روی‌داد نادرِ
+    ترکیب‌های خاص GSM-7 extended فقط کسر را کم می‌کند، نه زیاد).
+    """
+    if not text:
+        return 0
+    if all(ord(c) < 128 for c in text):
+        return 1 if len(text) <= 160 else -(-len(text) // 153)
+    return 1 if len(text) <= 70 else -(-len(text) // 67)
+
+
+def fit_sms_caption(caption: str, *, max_parts: int = 3) -> str:
+    """کوتاه‌کردن کپشن پیامک به سقف پارت — **کد پیگیری (خط آخر) هرگز حذف نمی‌شود**.
+
+    کپشن صف = ``{متن}\n(کد پیگیری: …)``؛ وقتی متن از سقف پارت بیشتر شود، فقط
+    «متن» کوتاه می‌شود (با «…») تا کسر اعتبار قابل پیش‌بینی بماند. ``max_parts``
+    صفر یا منفی = بدون سقف.
+    """
+    if not caption or max_parts <= 0 or sms_parts(caption) <= max_parts:
+        return caption
+    # جداکردن خط کد پیگیری (آخرین «\n(کد پیگیری: …)») — اگر نبود، کل متن بدنه است.
+    marker = "\n(کد پیگیری: "
+    cut = caption.rfind(marker)
+    body, tail = (caption[:cut], caption[cut:]) if cut != -1 else (caption, "")
+    per = 153 if all(ord(c) < 128 for c in body) else 67
+    budget = max(per, max_parts * per - len(tail) - 1)  # -1 جای «…»
+    body = body[:budget].rstrip() + "…"
+    return body + tail
+
+
 def to_smsir_mobile(raw: str) -> str:
     """نرمال‌سازی شمارهٔ موبایل ایران به فرمت پنل SMS.ir (``09XXXXXXXXX``).
 

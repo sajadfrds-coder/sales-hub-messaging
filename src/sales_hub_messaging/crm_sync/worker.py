@@ -162,6 +162,11 @@ class CrmSyncWorker:
                 subject=subject,
                 content=content,
                 dedup_marker=idem,
+                # ⭐ probe dedup فقط روی تلاش دوم به بعد (بعد از تلاشِ مبهم):
+                # اولین تلاش marker یکتا دارد و نمی‌تواند تکراری باشد — probe
+                # روی آن یک find_notes اضافی به ازای هر سابقه بود که backfill
+                # را کند و پیام‌گستر را درگیر می‌کرد.
+                dedup_probe=int(row["attempt_count"] or 0) > 1,
             )
         except CrmError as exc:
             if exc.transient:

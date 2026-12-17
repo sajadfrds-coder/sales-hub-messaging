@@ -369,12 +369,27 @@ def build_app(settings: Settings | None = None) -> FastAPI:
                 "SELECT last_error FROM crm_activity_sync "
                 "WHERE last_error IS NOT NULL ORDER BY updated_at DESC LIMIT 1"
             )
+            # ⭐ سلامت‌سنجی ناهماهنگی (آپدیت سنگین سوم): ردیف‌های SYNCINGِ
+            # گیرکرده (lease گذشته) = crm-sync-worker کرش کرده و reaper هنوز
+            # نجاروییده — بدون این عدد، «ناهماهنگی» بی‌توضیح می‌ماند.
+            stuck_syncing = await conn.fetchval(
+                "SELECT count(*) FROM crm_activity_sync WHERE status='SYNCING' "
+                "AND claimed_at < now() - ($1 || ' seconds')::interval",
+                max(60, int(settings.worker.sending_lease_s)),
+            )
+            oldest_pending_age_s = await conn.fetchval(
+                "SELECT EXTRACT(epoch FROM now() - min(next_attempt_at))::bigint "
+                "FROM crm_activity_sync WHERE status='PENDING'"
+            )
         by_status = {r["status"]: r["n"] for r in counts}
         return {
             "by_status": by_status,
             "pending": by_status.get("PENDING", 0),
+            "syncing": by_status.get("SYNCING", 0),
             "needs_review": by_status.get("NEEDS_REVIEW", 0),
             "synced": by_status.get("SYNCED", 0),
+            "stuck_syncing": int(stuck_syncing or 0),
+            "oldest_pending_age_s": oldest_pending_age_s,
             "oldest_pending_at": oldest.isoformat() if oldest else None,
             "last_error": (last_error or "")[:300] or None,
             "sync_channels": sorted(outbox.gate_sync_channels(settings.crm.sync_channels)),

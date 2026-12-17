@@ -385,6 +385,27 @@ class PayamgostarRestClient:
                 # برمی‌گردانند؛ ``.get`` روی list کرش می‌کرد.
                 if not isinstance(payload, dict):
                     payload = {}
+                # ⭐ رفع باگ «سینک مشکل دارد — ردیف SYNCED ولی سابقه ثبت نشده»:
+                # برخی نصب‌های پیام‌گستر خطای منطقی (اعتبارسنجی/مجوز/identity نامعلوم)
+                # را با HTTP 200 و پاکت ``{"Success": false, "Message": …}``
+                # برمی‌گردانند. بدون این گارد، پاسخ موفق فرض می‌شد، ردیف صف
+                # SYNCED می‌شد و سابقه برای همیشه از پرونده جا می‌ماند (از دست
+                # رفتن بی‌صدای داده). اکنون رد شدنِ صریح = CrmError قطعی →
+                # ردیف NEEDS_REVIEW با پیام واقعی سرور، نه SYNCED کاذب.
+                success_flag = payload.get("Success", payload.get("success"))
+                if success_flag is False:
+                    server_msg = str(
+                        payload.get("Message")
+                        or payload.get("message")
+                        or payload.get("Error")
+                        or ""
+                    )[:200]
+                    raise CrmError(
+                        "crm_note_rejected",
+                        "پیام‌گستر ثبت سابقه را رد کرد (HTTP 200 با "
+                        f"Success:false): {server_msg or 'بدون پیام'}",
+                        transient=False,
+                    )
                 crm_id = (
                     payload.get("CrmId")
                     or payload.get("crmId")

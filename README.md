@@ -242,10 +242,18 @@ src/sales_hub_messaging/
 
 ```bash
 python -m sales_hub_messaging crm-backfill --tenant <uuid> --days 30
+python -m sales_hub_messaging crm-backfill --tenant <uuid> --days 30 --until-drained
 # یا از API: POST /api/v1/crm-sync-backfill  {"days": 30, "include_starts": true}
 ```
 
-- **وضعیت صف** — `GET /api/v1/crm-sync-queue` (شمارش هر وضعیت + آخرین خطا)؛
+ایمنی‌های سینک (آپدیت سنگین سوم): پاکت `{"Success": false}` با HTTP 200 =
+خطای قطعی (نه SYNCED کاذب)؛ استعلام dedup فقط روی تلاش دوم به بعد (بدون
+کله‌زنی CRM در انتقال سوابق بزرگ)؛ ردیف‌های بدون identity پیام‌گستر هرگز صف
+نمی‌شوند؛ سابقهٔ خالی (بدون متن و فایل) skip می‌شود؛ rerun تا تخلیه کامل
+idempotent است.
+
+- **وضعیت صف** — `GET /api/v1/crm-sync-queue` (شمارش هر وضعیت + آخرین خطا +
+  `stuck_syncing` برای ردیف‌های SYNCINGِ گیرکرده + سن قدیمی‌ترین PENDING)؛
   خط‌زمانی پروندهٔ یک مخاطب — `GET /api/v1/contacts/{id}/crm-history`؛
   ردیف NEEDS_REVIEW پس از رفع علت — `POST /api/v1/crm-sync/{row_id}/retry`.
 - **worker ثبت در پرونده** — `python -m sales_hub_messaging crm-sync-worker`
@@ -266,6 +274,21 @@ python -m sales_hub_messaging crm-backfill --tenant <uuid> --days 30
 python -m sales_hub_messaging sms-reconcile            # daemon (هر ۱۲۰s)
 python -m sales_hub_messaging sms-reconcile --once     # برای cron/systemd
 ```
+
+### کنترل اعتبار پیامک (آپدیت سنگین سوم)
+
+- **پارت‌سنج + سقف پارت** — متن فارسی ۶۷ کاراکتر/پارت است؛ متن بلند تا ۱۴ پارت
+  (۱۴ برابر کسر اعتبار) می‌شد. کپشن مقصدهای پیامک به سقف
+  `SHM_SMSIR__MAX_PARTS` (پیش‌فرض ۳) کوتاه می‌شود — **کد پیگیری هرگز حذف
+  نمی‌شود**. (0 = بدون سقف؛ توصیه نمی‌شود.)
+- **بودجهٔ روزانهٔ پیامک** — `SHM_SMSIR__DAILY_SMS_BUDGET` (تعداد آیتم/روز/مستأجر؛
+  پیش‌فرض 0=خاموش). پس از پرشدن سهمیه، worker ارسال پیامک را متوقف می‌کند و
+  آیتم‌ها در صف می‌مانند (بدون سوزاندن attempt) تا ریست شبانه خودکار ادامه یابد.
+- **برآورد پیش از شلیک** — خروجی کمپین (dry-run و واقعی) `estimated_sms_credits`
+  دارد: چند کسر اعتبار در پیش است، قبل از ارسال.
+- مکانیزم‌های ضد-دوبل موجود: idempotency سطح درخواست، dedup گیرندهٔ ۵ثانیه‌ای
+  در worker، UNKNOWN بدون ارسال مجدد (فقط reconcile)، رضایتِ لغوشده هرگز ارسال
+  نمی‌شود.
 
 ## ۹) مراجع رسمی
 

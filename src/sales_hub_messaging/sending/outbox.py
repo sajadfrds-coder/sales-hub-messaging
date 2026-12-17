@@ -15,11 +15,13 @@ import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from functools import lru_cache
 from typing import Any
 
 import asyncpg
 
 from sales_hub_messaging import security
+from sales_hub_messaging.adapters.smsir import fit_sms_caption
 from sales_hub_messaging.domain.enums import (
     Channel,
     ConsentEventType,
@@ -29,6 +31,42 @@ from sales_hub_messaging.domain.enums import (
 from sales_hub_messaging.tenancy.store import SYSTEM_TENANT_ID
 
 logger = logging.getLogger(__name__)
+
+
+@lru_cache(maxsize=1)
+def smsir_defaults() -> Any:
+    """پیکربندی SMS.ir از env — سقف پارت کپشن پیامک (یک‌بار خوانده می‌شود).
+
+    lazy import تا import این ماژول پیکربندی را اجباری نکند.
+    """
+    from sales_hub_messaging.config import SmsIrSettings
+
+    return SmsIrSettings()
+
+
+async def smsir_items_sent_today(pool: asyncpg.Pool, tenant_id: str) -> int:
+    """شمارش آیتم‌های پیامکِ مصرف‌شدهٔ امروزِ این مستأجر — گیتِ بودجهٔ روزانه.
+
+    مبنا «آیتم» است نه پارت (هر آیتم حداقل ۱ پیامک کسر می‌کند؛ پارت‌ها با
+    ``fit_sms_caption`` از قبل سقف‌دار شده‌اند): ACCEPTED/UNKNOWN امروز
+    (قطعی‌شده) + SENDING جاری (در حال کسر اعتبار).
+    """
+    async with pool.acquire() as conn:
+        return int(
+            await conn.fetchval(
+                """
+                SELECT count(*) FROM send_target_items
+                WHERE platform = 'smsir' AND tenant_id = $1::uuid
+                  AND (
+                    (status IN ('ACCEPTED', 'UNKNOWN')
+                     AND finalized_at >= date_trunc('day', now()))
+                    OR
+                    (status = 'SENDING' AND claimed_at >= date_trunc('day', now()))
+                  )
+                """,
+                tenant_id,
+            )
+        )
 
 
 class InvalidTargetError(ValueError):
@@ -504,6 +542,15 @@ async def create_send_request(
                     if seq == 1
                     else f"بخش {seq} از {len(files)} — {file.file_name}\n(کد پیگیری: {ref})"
                 )
+                # ⭐ کنترل اعتبار پیامک (آپدیت سنگین سوم): متن فارسی ۶۷
+                # کاراکتر/پارت است؛ متن بلند بی‌سقف تا ۱۴ برابر کسر اعتبار
+                # می‌شد. کپشن مقصدهای smsir به سقف پارتِ پیکربندی کوتاه
+                # می‌شود — کد پیگیری (خط آخر) هرگز حذف نمی‌شود. کانال‌های
+                # بله/سفیر سقف ندارند (هیچ کسر پارتی‌ای ندارند).
+                if target.platform is Channel.SMSIR:
+                    caption = fit_sms_caption(
+                        caption, max_parts=smsir_defaults().max_parts
+                    )
                 # آیتم بدون storage_key = پیام متنی synthesized (کمپین فقط-متن)
                 item_kind = "text" if not file.storage_key else "document"
                 await conn.execute(

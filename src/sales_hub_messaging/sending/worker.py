@@ -323,6 +323,38 @@ class SendWorker:
                 )
                 return
             idem = str(item["id"])
+            # ⭐ بودجهٔ روزانهٔ پیامک (کنترل اعتبار — آپدیت سنگین سوم): اگر
+            # سهمیهٔ روزِ مستأجر پر شده، آیتم پیامک **ارسال نمی‌شود** —
+            # مستقیماً schedule_retry می‌شود (نه _on_transient!) تا attempt
+            # بسوزانده نشود و آیتم تا ریست سهمیه (نیمه‌شب) در صف PENDING بماند
+            # و خودکار ارسال شود. بدون این گیت یک کمپین بزرگ کل اعتبار پنل
+            # SMS.ir را یک‌شبه می‌سوزاند؛ با _on_transient هم بعد از
+            # max_attempts تلاش، FAILED می‌شد که برای «اتمام سهمیه» اشتباه است.
+            if (
+                channel is Channel.SMSIR
+                and self._settings.smsir.daily_sms_budget > 0
+            ):
+                used = await outbox.smsir_items_sent_today(self._pool, tenant_id)
+                if used >= self._settings.smsir.daily_sms_budget:
+                    budget = self._settings.smsir.daily_sms_budget
+                    logger.warning(
+                        "sms budget exhausted ref=%s tenant=%s used=%d/%d — "
+                        "ارسال به ریست سهمیه موکول شد",
+                        item["ref_code"], tenant_id[:8], used, budget,
+                    )
+                    # توقف bucket پیامک این مستأجر تا پایان پنجره — بقیهٔ
+                    # آیتم‌های smsir هم بدون churn در صف می‌مانند.
+                    self._last_send[(tenant_id, channel)] = (
+                        time.monotonic() + 1800.0
+                    )
+                    await outbox.schedule_retry(
+                        self._pool,
+                        str(item["id"]),
+                        code="sms_budget_exhausted",
+                        delay_s=1800.0,
+                        retry_after_s=1800,
+                    )
+                    return
             # ⭐ heartbeat: lease را در حین فراخوانی طولانی آداپتور تمدید می‌کند
             # تا reaper ردیف زنده را به UNKNOWN نزند (آپلود بزرگ/FloodWait/pacing).
             async with self._heartbeat(idem):

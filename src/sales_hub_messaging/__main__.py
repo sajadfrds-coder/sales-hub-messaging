@@ -121,24 +121,39 @@ async def _cmd_crm_backfill(args: argparse.Namespace) -> None:
     # gate_sync_channels اعمال می‌شود)؛ بدون آن، کانال‌های پیکربندی می‌آیند.
     sync_channels = outbox.gate_sync_channels(args.channel or settings.crm.sync_channels)
     try:
-        enqueued_outbound = await backfill.enqueue_outbound_history(
-            pool,
-            tenant_id,
-            days=args.days,
-            sync_channels=sync_channels,
-            batch_limit=args.batch,
-        )
-        enqueued_starts = (
-            await backfill.enqueue_start_history(
+        if args.until_drained:
+            # ⭐ انتقال کامل تا تخلیه — بچ‌به‌بچ تا وقتی چیزی جدید صف نشود
+            # (رفع «هر اجرا فقط ۵۰۰ ردیف می‌برد»).
+            summary = await backfill.enqueue_history_until_drained(
                 pool,
                 tenant_id,
                 days=args.days,
                 sync_channels=sync_channels,
                 batch_limit=args.batch,
             )
-            if not args.no_starts
-            else 0
-        )
+            enqueued_outbound = summary["outbound"]
+            enqueued_starts = 0 if args.no_starts else summary["starts"]
+            drained = summary["drained"]
+        else:
+            enqueued_outbound = await backfill.enqueue_outbound_history(
+                pool,
+                tenant_id,
+                days=args.days,
+                sync_channels=sync_channels,
+                batch_limit=args.batch,
+            )
+            enqueued_starts = (
+                await backfill.enqueue_start_history(
+                    pool,
+                    tenant_id,
+                    days=args.days,
+                    sync_channels=sync_channels,
+                    batch_limit=args.batch,
+                )
+                if not args.no_starts
+                else 0
+            )
+            drained = None
         print(
             json.dumps(
                 {
@@ -148,6 +163,7 @@ async def _cmd_crm_backfill(args: argparse.Namespace) -> None:
                     "sync_channels": sorted(sync_channels),
                     "enqueued_outbound": enqueued_outbound,
                     "enqueued_starts": enqueued_starts,
+                    **({"drained": drained} if drained is not None else {}),
                     "note": "ثبت در پرونده توسط crm-sync-worker انجام می‌شود.",
                 },
                 ensure_ascii=False,
@@ -396,6 +412,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--batch", type=int, default=500, help="سقف هر اجرا (پیش‌فرض ۵۰۰)")
     p.add_argument(
         "--no-starts", action="store_true", help="رخدادهای استارت را سابقه نکن"
+    )
+    p.add_argument(
+        "--until-drained",
+        action="store_true",
+        help="تا تخلیهٔ کامل ادامه بده (بچ‌به‌بچ) — برای انتقال سوابق بزرگ",
     )
     p.set_defaults(func=_cmd_crm_backfill)
 

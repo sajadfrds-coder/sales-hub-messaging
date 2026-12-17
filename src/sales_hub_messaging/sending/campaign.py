@@ -467,10 +467,23 @@ async def create_campaign(
         auto_consent=spec.auto_consent,
         apply=not spec.dry_run,
     )
+    # ⭐ برآورد اعتبار پیامک پیش از اجرا (آپدیت سنگین سوم): خروجی dry-run و
+    # واقعی هر دو این عدد را دارند تا کاربر قبل از شلیک بداند چند کسر اعتبار
+    # در پیش است (پارت‌های کپشن سقف‌دار با fit_sms_caption حساب می‌شود).
+    estimated_sms_credits = 0
+    if routing.stats.via_sms and spec.sms_channel is Channel.SMSIR:
+        from sales_hub_messaging.adapters.smsir import fit_sms_caption, sms_parts
+
+        sample = fit_sms_caption(
+            f"{spec.message_text}\n(کد پیگیری: SH-XXXXXXXX)",
+            max_parts=outbox.smsir_defaults().max_parts,
+        )
+        estimated_sms_credits = routing.stats.via_sms * sms_parts(sample)
     payload: dict[str, Any] = {
         "dry_run": spec.dry_run,
         "stats": routing.stats.as_dict(),
         "warnings": routing.warnings,
+        "estimated_sms_credits": estimated_sms_credits,
         "request_id": None,
         "created": False,
         "view": None,
