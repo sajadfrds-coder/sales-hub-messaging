@@ -11,6 +11,16 @@
 
 > زبان پیاده‌سازی: Python 3.11+ · پایگاه داده: PostgreSQL 15+ (سند، بخش ۷.۳)
 
+> **حرفه‌ای‌سازی (v1.0.0):** CI خودکار (`.github/workflows/ci.yml` — ruff/compile/
+> pytest/عملکردی روی Python 3.11 و 3.12)، استقرار یک‌دستی (`docker compose up -d`
+> — postgres+migrate+api+workers+reaper)، ابزارهای عملیات (`make help`)، دستور
+> `migrate` با جدول tracking و `CHANGELOG.md` کامل.
+
+> **فعال‌سازی CI:** فایل `.github/workflows/ci.yml` آماده است اما پوش فایل‌های
+> workflow به PAT با scope `workflow` نیاز دارد. پس از افزودن scope به توکن:
+> `git add .github && git commit -m "ci: activate workflow" && git push` — یا فایل
+> را از web UI در مسیر بالا بسازید. محتوای آن همین مخزن (گیت‌های کامل) است.
+
 ---
 
 ## ۱) وضعیت کانال‌ها (خلاصهٔ فنی — جزئیات در `docs/ARCHITECTURE.md`)
@@ -60,8 +70,9 @@
 pip install -e ".[api,crm]"
 pip install -e ".[telegram-user]"     # فقط اگر MTProto فعال است
 
-# ۲) دیتابیس (001 هسته + 002 چندمستأجری + 003 CRM/سینک/لینک‌استارت + 004 کمپین/وب‌هوک + 005 smsir)
-for f in migrations/*.sql; do psql "$SHM_DATABASE__URL" -f "$f"; done
+# ۲) دیتابیس — مایگریشن‌ها با جدول tracking (idempotent؛ اجرای مکرر بی‌خطر)
+python -m sales_hub_messaging migrate
+# جایگزین دستی (قدیمی): for f in migrations/*.sql; do psql "$SHM_DATABASE__URL" -f "$f"; done
 
 # ۳) تنظیمات
 cp .env.example .env   # MASTER_KEY و INTERNAL_TOKEN را کامل کنید

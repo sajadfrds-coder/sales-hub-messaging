@@ -1564,6 +1564,78 @@ def test_queue_health_v2() -> None:
     assert "oldest_pending_age_s" in src
 
 
+def test_ci_workflow_gates() -> None:
+    """⭐ CI حرفه‌ای: هر push/PR همهٔ گیت‌ها را روی py3.11+3.12 می‌گذراند."""
+    import pathlib as _pl
+
+    wf = _pl.Path(".github/workflows/ci.yml")
+    assert wf.is_file(), "فایل CI باید وجود داشته باشد"
+    src = wf.read_text(encoding="utf-8")
+    for gate in ("ruff check src/", "compileall", "pytest", "debug_contact_sync_test"):
+        assert gate in src, f"گیت {gate} در CI نیست"
+    assert '"3.11"' in src and '"3.12"' in src, "ماتریس دو نسخهٔ Python"
+    assert "pull_request:" in src and "push:" in src, "اجرای روی push و PR"
+
+
+def test_dockerfile_production_grade() -> None:
+    """⭐ ایمیج production: multi-stage، non-root، healthcheck واقعی DB."""
+    import pathlib as _pl
+
+    src = _pl.Path("Dockerfile").read_text(encoding="utf-8")
+    assert "AS build" in src and "FROM python:3.12-slim" in src, "multi-stage"
+    assert "USER shm" in src and "useradd" in src, "non-root"
+    assert "HEALTHCHECK" in src and "/healthz" in src, "healthcheck روی healthz (DB)"
+    assert "EXPOSE 8080" in src
+    assert "migrations" in src, "مایگریشن‌ها داخل ایمیج"
+
+
+def test_compose_full_stack() -> None:
+    """⭐ استقرار یک‌دستی: postgres + migrate + api + هر دو worker + reaper."""
+    import pathlib as _pl
+
+    src = _pl.Path("docker-compose.yml").read_text(encoding="utf-8")
+    for svc in ("postgres:", "migrate:", "api:", "send-worker:", "crm-sync-worker:", "reaper:"):
+        assert svc in src, f"سرویس {svc} در compose نیست"
+    assert "service_healthy" in src, "ترتیب راه‌اندازی با healthcheck"
+    assert "service_completed_successfully" in src, "مایگریشن پیش از سرویس‌ها"
+    assert "pgdata:" in src and "storage:" in src, "volumeهای پایدار"
+    assert "SHM_DATABASE__URL" in src, "override اتصال به postgres"
+
+
+def test_makefile_ops() -> None:
+    """⭐ ابزارهای عملیات: make ci/test/migrate/docker-up + راهنما."""
+    import pathlib as _pl
+
+    src = _pl.Path("Makefile").read_text(encoding="utf-8")
+    for t in ("ci:", "test:", "lint:", "compile:", "migrate:", "docker-up:", "help:"):
+        assert t in src, f"هدف make {t} نیست"
+    assert ".DEFAULT_GOAL := help" in src
+
+
+def test_migrate_command_wiring() -> None:
+    """⭐ دستور migrate با جدول tracking + نسخهٔ 1.0.0 + CHANGELOG."""
+    import inspect
+    import pathlib as _pl
+    import tomllib
+
+    from sales_hub_messaging import __main__ as main_mod
+    from sales_hub_messaging import migrations as mig_mod
+
+    src = inspect.getsource(mig_mod.apply_migrations)
+    assert "schema_migrations" in src, "جدول tracking"
+    assert "sorted(" in src, "ترتیب قطعی مایگریشن‌ها"
+    assert "concurrently" in src.lower(), "شاخهٔ autocommit برای CONCURRENTLY"
+    assert "conn.transaction()" in src, "هر مایگریشن در یک تراکنش"
+    main_src = inspect.getsource(main_mod)
+    assert "_cmd_migrate" in main_src and '"migrate"' in main_src
+    import tomllib
+
+    pyproject = tomllib.loads(_pl.Path("pyproject.toml").read_text(encoding="utf-8"))
+    assert pyproject["project"]["version"] == "1.0.0"
+    changelog = _pl.Path("CHANGELOG.md").read_text(encoding="utf-8")
+    assert "## [1.0.0]" in changelog and "CRM_NOTE_REJECTED".lower() in changelog.lower()
+
+
 if __name__ == "__main__":
     print("=== Sales Hub Messaging — Smoke Test ===\n")
     test("normalize_phone (Persian/Arabic/landline)", test_normalize_phone)
@@ -1644,4 +1716,10 @@ if __name__ == "__main__":
     test("sms credit: parts estimator + tracking-safe caption cap", test_sms_credit_parts_and_caption)
     test("sms budget gate + campaign estimate wiring", test_sms_budget_gate_wiring)
     test("queue health v2 (stuck_syncing + oldest age)", test_queue_health_v2)
+    # ---- round-11: حرفه‌ای‌سازی (CI/Docker/Makefile/migrate/نسخه) ----
+    test("CI workflow gates (py3.11+3.12 matrix)", test_ci_workflow_gates)
+    test("Dockerfile production-grade (non-root + healthcheck)", test_dockerfile_production_grade)
+    test("compose full-stack ordering (migrate→services)", test_compose_full_stack)
+    test("Makefile ops targets", test_makefile_ops)
+    test("migrate command + version 1.0.0 + changelog", test_migrate_command_wiring)
     print("\n=== ALL TESTS PASSED ===")

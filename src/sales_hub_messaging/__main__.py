@@ -107,6 +107,20 @@ async def _cmd_crm_sync_worker(args: argparse.Namespace) -> None:
         await pool.close()
 
 
+async def _cmd_migrate(args: argparse.Namespace) -> None:
+    """مایگریشن‌ها با جدول tracking — جایگزین حلقهٔ دستی psql (دور ۴)."""
+    import sales_hub_messaging.db as db_mod
+    from sales_hub_messaging.migrations import apply_migrations
+
+    settings = Settings()
+    pool = await db_mod.create_pool(settings.database)
+    try:
+        summary = await apply_migrations(pool, Path(args.dir).resolve())
+        print(json.dumps({"ok": True, **summary}, ensure_ascii=False))
+    finally:
+        await pool.close()
+
+
 async def _cmd_crm_backfill(args: argparse.Namespace) -> None:
     """انتقال سوابق (backfill) — تاریخچهٔ بله → صف CRM → پروندهٔ مشتری پیام‌گستر."""
     import sales_hub_messaging.db as db_mod
@@ -398,6 +412,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.set_defaults(func=_cmd_crm_sync_worker)
 
+    p = sub.add_parser(
+        "migrate",
+        help="اعمال مایگریشن‌ها با جدول tracking (idempotent — جایگزین psql دستی)",
+    )
+    p.add_argument(
+        "--dir",
+        default="migrations",
+        help="پوشهٔ مایگریشن‌ها (پیش‌فرض: migrations/ از ریشهٔ مخزن)",
+    )
+    p.set_defaults(func=_cmd_migrate)
     p = sub.add_parser(
         "crm-backfill",
         help="انتقال سوابق: تاریخچهٔ بله → صف CRM → پروندهٔ مشتری پیام‌گستر",

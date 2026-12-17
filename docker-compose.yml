@@ -1,0 +1,105 @@
+# Sales Hub Messaging — استقرار کامل با یک دستور: `docker compose up -d`
+#
+# ⭐ حرفه‌ای‌سازی (دور ۴): به‌جای چند ترمینال دستی، کل سیستم در یک فایل:
+#   postgres         — دیتابیس (صف outbox، مخاطبین، سابقهٔ CRM)
+#   migrate          — یک‌بار اجرا: مایگریشن‌ها با جدول tracking (idempotent)
+#   api              — API داخلی (وب‌هوک بله، کمپین، سلامت صف)
+#   send-worker      — worker ارسال (بله/سفیر/ایتا/روبیکا/تلگرام/SMS.ir)
+#   crm-sync-worker  — ثبت «سابقهٔ بله» در پروندهٔ مشتری پیام‌گستر
+#   reaper           — جاروی صف (worker_lost → UNKNOWN، لغو رضایت، صف CRM)
+#
+# پیکربندی از .env همین پوشه خوانده می‌شود (پیشوند SHM_، تفکیک با __) —
+# فقط SHM_DATABASE__URL باید به سرویس postgres اشاره کند (override پایین).
+# رمزها را در .env نگه دارید؛ .env.example قالب کامل و مستند است.
+
+name: sales-hub-messaging
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: sales_hub
+      POSTGRES_PASSWORD: ${SHM_PG_PASSWORD:-change-me-strong}
+      POSTGRES_DB: sales_hub
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sales_hub -d sales_hub"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  migrate:
+    build: .
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      SHM_DATABASE__URL: postgresql://sales_hub:${SHM_PG_PASSWORD:-change-me-strong}@postgres:5432/sales_hub
+    command: ["python", "-m", "sales_hub_messaging", "migrate"]
+
+  api:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    env_file: .env
+    environment:
+      SHM_DATABASE__URL: postgresql://sales_hub:${SHM_PG_PASSWORD:-change-me-strong}@postgres:5432/sales_hub
+      SHM_STORAGE__ROOT: /data/storage
+    ports:
+      - "${SHM_API_PORT:-8080}:8080"
+    volumes:
+      - storage:/data/storage
+    command: ["python", "-m", "sales_hub_messaging", "api"]
+
+  send-worker:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    env_file: .env
+    environment:
+      SHM_DATABASE__URL: postgresql://sales_hub:${SHM_PG_PASSWORD:-change-me-strong}@postgres:5432/sales_hub
+      SHM_STORAGE__ROOT: /data/storage
+    volumes:
+      - storage:/data/storage
+    command: ["python", "-m", "sales_hub_messaging", "send-worker"]
+
+  crm-sync-worker:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    env_file: .env
+    environment:
+      SHM_DATABASE__URL: postgresql://sales_hub:${SHM_PG_PASSWORD:-change-me-strong}@postgres:5432/sales_hub
+    command: ["python", "-m", "sales_hub_messaging", "crm-sync-worker"]
+
+  reaper:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    env_file: .env
+    environment:
+      SHM_DATABASE__URL: postgresql://sales_hub:${SHM_PG_PASSWORD:-change-me-strong}@postgres:5432/sales_hub
+    command: ["python", "-m", "sales_hub_messaging", "reaper"]
+
+volumes:
+  pgdata:
+  storage:
