@@ -231,7 +231,7 @@ def build_onboarding_router(
 
     @router.put(
         "/me/crm-config",
-        summary="ثبت/به‌روزرسانی سرور پیام‌گستر خودم + verify واقعی (فقط‌خواندنی REST)",
+        summary="ثبت/به‌روزرسانی سرور پیام‌گستر خودم + verify واقعی (سینک سابقهٔ بله)",
     )
     async def upsert_crm(
         body: dict[str, Any], tenant: Tenant = Depends(require_tenant)
@@ -240,15 +240,16 @@ def build_onboarding_router(
         wsdl_url = str(body.get("wsdl_url") or "").strip()
         username = str(body.get("username") or "").strip()
         password = str(body.get("password") or "")
-        api_mode = str(body.get("api_mode") or "rest").strip() or "rest"
-        # ⭐ فقط‌خواندنی: SOAP حذف شده؛ base_url (REST) الزامی است. wsdl_url و
-        # api_mode برای سازگاری کلاینت‌های قدیمی پذیرفته و در DB ذخیره می‌شوند
-        # ولی گیت‌وی دیگر از آن‌ها استفاده نمی‌کند.
+        api_mode = str(body.get("api_mode") or "auto").strip() or "auto"
+        # ⭐ سینک «سابقهٔ بله»: ثبت BusinessNote در پروندهٔ مشتری فعال است —
+        # REST-first (note/create خودکار تشخیص داده می‌شود) و SOAP پشبان برای
+        # نصب‌های قدیمی (wsdl_url). این فیلدها مسیرِ ثبت سابقه را تعیین می‌کنند.
         if not base_url:
             raise HTTPException(
                 422,
                 "base_url (REST — مثال https://crm.mycompany.ir) الزامی است؛ "
-                "سینک پیام‌گستر فقط‌خواندنی است و SOAP دیگر پشتیبانی نمی‌شود.",
+                "برای نصب‌های قدیمی بدون REST-note، wsdl_url را هم برای fallback "
+                "SOAP ثبت کنید.",
             )
         if not (username and password):
             raise HTTPException(
@@ -299,9 +300,14 @@ def build_onboarding_router(
                 verify_ssl=verify_ssl,
                 person_type_key=person_type_key,
                 timeout_s=settings.crm.timeout_s,
+                # مسیر ثبت سابقه (بله) — همان چیزی که worker استفاده می‌کند
+                wsdl_url=wsdl_url,
+                api_mode=api_mode,
+                note_endpoint=note_endpoint,
+                crm_object_type_code=crm_object_type_code,
             )
         )
-        # verify واقعی (فقط‌خواندنی): auth + فراخوانی زنده + شمارش اشخاص (REST).
+        # verify واقعی: auth + فراخوانی زنده + شمارش اشخاص (REST → SOAP پشبان).
         # ⭐ cooldown per-tenant: اگر verify اخیراً زده شده، شبکه را نمی‌زنیم تا
         # پیام‌گستر با تلاش‌های زیاد حساب را قفل نکند. پیکربندی ذخیره شده ولی
         # وضعیت UNVERIFIED می‌ماند تا بعد از cooldown دوباره تلاش کند.

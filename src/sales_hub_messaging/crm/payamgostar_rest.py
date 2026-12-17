@@ -20,17 +20,21 @@
               همان فیلدهای کامل از جمله PhoneContacts را دارد.)
         POST /api/v2/crmobject/person/get   — body: {"Id": "<guid>"}
 
-    ⭐ فقط‌خواندنی: این کلاینت هرگز چیزی در پیام‌گستر نمی‌نویسد. ثبت
-    یادداشت/BusinessNote (note/create، businessnote/create) به‌طور کامل حذف
-    شده است؛ خواستهٔ کاربر: «سینک فقط بخواند، هیچ‌جا به پیام‌گستر دست نزند».
+    ثبت «سابقهٔ بله» در پروندهٔ مشتری (BusinessNote) — REST-first:
+        POST api/v2/crmobject/note/create          (کاندیدای اصلی)
+        POST api/v2/crmobject/businessnote/create  (کاندیدای جایگزین)
+             body: {Subject, IdentityId, Content|Description, CrmObjectTypeCode?}
+             پاسخ: {"CrmId"|"Id", ...}
+        مسیر و فیلد متن به‌ازای هر نصب متفاوت است؛ ترکیبِ موفق کش می‌شود و با
+        ``note_endpoint`` می‌توان مسیر دقیق را الزامی کرد.
 
 طراحی خطاها (CrmError):
     * 401/403 و 422 → قطعی (تکرار بی‌فایده)؛
     * 404 endpoint → قطعی برای همان endpoint؛
     * 5xx و timeout/شبکه → موقت.
 
-⚠️ قاعدهٔ طلایی حفظ می‌شود: این کلاینت فقط می‌خواند؛ خطای آن هرگز باعث
-ارسال مجدد پیام نمی‌شود.
+⚠️ قاعدهٔ طلایی حفظ می‌شود: خطای این کلاینت هرگز باعث ارسال مجدد پیام
+نمی‌شود — فقط صف CRM (crm_activity_sync) retry می‌کند.
 """
 
 from __future__ import annotations
@@ -51,6 +55,22 @@ _AUTH_PATHS = ("/api/v1/auth", "/api/v2/auth/login")
 _PING_PATH = "/api"
 _PERSON_FIND_PATH = "api/v2/crmobject/person/find"
 _PERSON_GET_PATH = "api/v2/crmobject/person/get"
+
+#: کاندیداهای REST ثبت یادداشت — به ترتیب امتحان می‌شوند و نسخهٔ موفق کش می‌شود.
+_NOTE_ENDPOINT_CANDIDATES = (
+    "api/v2/crmobject/note/create",
+    "api/v2/crmobject/businessnote/create",
+)
+
+#: کاندیداهای REST جست‌وجوی یادداشت (dedup) — best-effort: اگر هیچ‌کدام روی
+#: این نصب وجود نداشتند، dedup خاموش می‌شود و ثبت ادامه می‌یابد (نه خطا).
+_NOTE_FIND_CANDIDATES = (
+    "api/v2/crmobject/note/find",
+    "api/v2/crmobject/businessnote/find",
+)
+
+#: فیلد متن یادداشت در بدنهٔ create — هر نصب یکی از این دو را می‌پذیرد.
+_NOTE_BODY_STYLES = ("Content", "Description")
 
 _TOKEN_EARLY_REFRESH_S = 60.0  # تازه‌سازی توکن ۱ دقیقه قبل از انقضا
 
@@ -84,6 +104,7 @@ class PayamgostarRestClient:
         verify_ssl: bool = True,
         person_type_key: str = "person",
         proxy: str | None = None,
+        note_endpoint: str = "",
     ) -> None:
         if not base_url:
             raise ValueError("base_url پیام‌گستر خالی است")
@@ -104,6 +125,10 @@ class PayamgostarRestClient:
             follow_redirects=True,
         )
         self._token: _Token | None = None
+        # ثبت سابقه: مسیر/سبک تشخیص‌داده‌شده (None = هنوز تشخیص داده نشده)
+        self._note_endpoint: str | None = note_endpoint or None
+        self._note_body_style: str | None = None
+        self._note_find_path: str | None = None
         # ⭐ رفع باگ: قفل serialization روی re-auth. بدون آن، هر درخواست هم‌زمانی
         # که 401 می‌گیرد، authenticate(force=True) جدا می‌زند → طوفان POST /auth
         # → پیام‌گستر حساب را بعد از تلاش زیاد قفل می‌کند (403). fast-path (توکن
@@ -256,6 +281,138 @@ class PayamgostarRestClient:
             )
         return payload
 
+    # ------------------------------------------------------------------ note
+
+    async def find_notes_for_identity(self, identity_id: str) -> list[dict[str, Any]]:
+        """جست‌وجوی یادداشت‌های یک هویت (best-effort) — برای dedup پیش از ثبت.
+
+        ⭐ انگیزه: در retry بعد از timeout نباید یادداشت تکراری ثبت شود
+        (timeout یعنی «شاید ثبت شده ولی پاسخ گم شده»). REST هیچ endpoint
+        جست‌وجوی تضمین‌شده‌ای در کلاینت رسمی ندارد، پس کاندیداهای
+        ``note/find``/``businessnote/find`` را به‌ترتیب امتحان می‌کنیم؛ اگر
+        هیچ‌کدام جواب نداد (404/400/خطا)، لیست خالی برمی‌گردد → dedup خاموش
+        و ثبت ادامه می‌یابد (نه خطا، نه تکرار اجباری).
+
+        کوئری بر اساس ``IdentityId`` با Operator Equals (0) ساخته می‌شود؛ پاسخ
+        می‌تواند ``data`` یا ``Data`` باشد (PascalCase در نسخه‌های legacy).
+        """
+        if not identity_id:
+            return []
+        body: dict[str, Any] = {
+            "Queries": [
+                {
+                    "LogicalOperator": 0,
+                    "Field": "IdentityId",
+                    "Operator": 0,  # Equals
+                    "Value": identity_id,
+                }
+            ],
+            "Orders": [],
+            "SelectFields": [],
+            "PageNumber": 1,
+            "PageSize": 50,
+        }
+        for path in _NOTE_FIND_CANDIDATES:
+            try:
+                response = await self._request(
+                    "POST", path, json_body=body, passthrough=(404, 400)
+                )
+            except CrmError:
+                # خطای شبکه/احراز هویت → کاندیدای بعدی یا همه خاموش
+                continue
+            if response.status_code in (404, 400):
+                continue  # این endpoint وجود ندارد یا بدنه را نمی‌پذیرد
+            payload = _json(response, default={})
+            if not isinstance(payload, dict):
+                continue
+            data = payload.get("data") or payload.get("Data")
+            if isinstance(data, list):
+                self._note_find_path = path
+                return [n for n in data if isinstance(n, dict)]
+        return []
+
+    async def create_note(
+        self,
+        *,
+        identity_id: str,
+        subject: str,
+        content: str,
+        crm_object_type_code: str = "",
+    ) -> str | None:
+        """ثبت یادداشت (سابقهٔ بله) روی هویت مشتری — تشخیص خودکار endpoint/فیلد.
+
+        کاندیدها: (endpoint × فیلد متن). اولین ترکیب موفق کش می‌شود تا
+        فراخوانی‌های بعدی فقط یک درخواست بزنند. 404/400 برای همهٔ کاندیداها →
+        خطای قطعی با راهنمای روشن (تا لایهٔ بالاتر SOAP را امتحان کند یا
+        NEEDS_REVIEW شود).
+        """
+        base_body: dict[str, Any] = {
+            "Subject": subject,
+            "IdentityId": identity_id,
+        }
+        if crm_object_type_code:
+            base_body["CrmObjectTypeCode"] = crm_object_type_code
+
+        endpoints = (self._note_endpoint,) if self._note_endpoint else _NOTE_ENDPOINT_CANDIDATES
+        styles = (self._note_body_style,) if self._note_body_style else _NOTE_BODY_STYLES
+        last_error: CrmError | None = None
+
+        for endpoint in endpoints:
+            for style in styles:
+                body = {**base_body, style: content}
+                # 404/400 «رفع نمی‌شوند» تا خود create_note تصمیم بگیرد:
+                # 404 = این endpoint وجود ندارد (کاندیدای بعدی)؛
+                # 400 = فیلد متن این endpoint را نمی‌پذیرد (سبک بعدی).
+                response = await self._request(
+                    "POST", endpoint, json_body=body, passthrough=(404, 400)
+                )
+                if response.status_code == 404:
+                    last_error = CrmError(
+                        "crm_note_endpoint_not_found",
+                        f"مسیر REST ثبت یادداشت ({endpoint}) روی این سرور وجود ندارد.",
+                        transient=False,
+                    )
+                    break  # این endpoint وجود ندارد؛ کاندیدای بعدی
+                if response.status_code == 400:
+                    last_error = CrmError(
+                        "crm_note_body_rejected",
+                        f"بدنهٔ یادداشت با فیلد {style} رد شد (400): {response.text[:200]}",
+                        transient=False,
+                    )
+                    continue
+                payload = _json(response, default={})
+                # ⭐ گارد غیر-dict: برخی endpointها یادداشت را به‌صورت آرایهٔ شناسه
+                # برمی‌گردانند؛ ``.get`` روی list کرش می‌کرد.
+                if not isinstance(payload, dict):
+                    payload = {}
+                crm_id = (
+                    payload.get("CrmId")
+                    or payload.get("crmId")
+                    or payload.get("Id")
+                    or payload.get("id")
+                )
+                self._note_endpoint = endpoint
+                self._note_body_style = style
+                logger.info(
+                    "سابقهٔ بله REST ثبت شد (endpoint=%s, style=%s, crm_id=%s)",
+                    endpoint,
+                    style,
+                    crm_id,
+                )
+                return str(crm_id) if crm_id else None
+        if self._note_endpoint and self._note_body_style:
+            # ترکیب کش‌شده قبلاً جواب داده بود ولی این بار 404/400 گرفت؟
+            # کش را باطل کن تا دفعهٔ بعد دوباره تشخیص بدهیم.
+            self._note_endpoint = None
+            self._note_body_style = None
+        raise last_error or CrmError(
+            "crm_note_unsupported",
+            "هیچ‌کدام از مسیرهای REST ثبت یادداشت روی این سرور جواب نداد؛ "
+            "از حالت SOAP (wsdl_url) استفاده کنید یا مسیر دقیق را در "
+            "note_endpoint تنظیم کنید.",
+            transient=False,
+        )
+
     # ---------------------------------------------------------------- verify
 
     async def verify(self) -> tuple[bool, str]:
@@ -280,10 +437,10 @@ class PayamgostarRestClient:
             total = page.total
         except CrmError as exc:
             # ⭐ رفع باگ: نسخهٔ قبلی اینجا True برمی‌گرداند — گمراه‌کننده بود.
-            # چون سینک «فقط‌خواندنی» است و کل قابلیتِ مفید، خواندن اشخاص است،
-            # اگر find_persons خطا بدهد، اتصال «تأییدنشده» باید گزارش شود تا
-            # کاربر بداند سینک مخاطبین کار نخواهد کرد و دسترسی مشاهدهٔ اشخاص
-            # را به حساب سرویس بدهد.
+            # خواندن اشخاص هم مبنای «سینک مخاطبین» است و هم منبع identity برای
+            # ثبت «سابقهٔ بله» در پرونده؛ اگر find_persons خطا بدهد، اتصال
+            # «تأییدنشده» باید گزارش شود تا کاربر بداند هر دو سینک کار نخواهند
+            # کرد و دسترسی مشاهدهٔ اشخاص را به حساب سرویس بدهد.
             return False, (
                 f"احراز هویت REST موفق بود ({token.auth_path}) اما خواندن اشخاص "
                 f"ناموفق است: {exc} — حساب سرویس باید دسترسی «مشاهدهٔ اشخاص/هویت‌ها» "

@@ -154,6 +154,10 @@ class SendWorker:
         self._last_sent_ok: dict[tuple[str, Channel, str], float] = {}
         self._bot_usernames: dict[tuple[str, Channel], str | None] = {}
         self._stopping = asyncio.Event()
+        # ⭐ سینک «سابقهٔ بله» در پروندهٔ مشتری پیام‌گستر: کانال‌های مجاز از
+        # پیکربندی (گاردِ «فقط و فقط بله» در outbox.gate_sync_channels اعمال
+        # می‌شود) — به finalize_item پاس داده می‌شود تا ردیف صف CRM ساخته شود.
+        self._sync_channels = outbox.gate_sync_channels(settings.crm.sync_channels)
 
     async def run_forever(self, channels: Sequence[Channel] | None = None) -> None:
         if channels is None:
@@ -452,6 +456,8 @@ class SendWorker:
             external_message_id=getattr(result, "external_message_id", None),
             error_class=error_class,
             error_code=getattr(error, "code", None),
+            # ⭐ سابقهٔ بله → صف CRM (فقط خانوادهٔ بله؛ گارد در outbox).
+            sync_channels=self._sync_channels,
         )
         # ⭐ observability: شمارش نتیجه و مدت فراخوانی آداپتور.
         _metrics.SENDS_TOTAL.labels(

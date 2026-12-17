@@ -130,7 +130,7 @@ class WorkerSettings(BaseModel):
 
 
 class CrmSettings(BaseModel):
-    """اتصال فقط‌خواندنی به پیام‌گستر (REST):
+    """اتصال به پیام‌گستر (REST در اولویت + SOAP پشبان) با سینک «سابقهٔ بله».
 
     base_url: ریشهٔ سرور پیام‌گستر شما؛ مثال:
         https://crm.mycompany.ir یا https://mycompany.payamgostar.com
@@ -142,11 +142,27 @@ class CrmSettings(BaseModel):
 
     person_type_key: مقدار TypeKey سرویس person/find (پیش‌فرض «person»).
 
-    ⭐ فقط‌خواندنی (خواستهٔ کاربر: «سینک فقط بخواند، هیچ‌جا به پیام‌گستر دست
-    نزند»): این پیکربندی دیگر هیچ فیلد نوشتنی (write_back_enabled،
-    note_endpoint، crm_object_type_code، wsdl_url، api_mode) ندارد — ثبت
-    یادداشت/BusinessNote و SOAP به‌طور کامل حذف شده‌اند. فقط خواندن اشخاص
-    (find_persons/get_person) و تأیید اتصال (verify) با REST باقی مانده است.
+    ⭐ سینک «سابقهٔ مکالمهٔ بله» در پروندهٔ مشتری (خواستهٔ کاربر: سنگین‌ترین
+    آپدیتِ «بله ↔ پیام‌گستر» — انتقال سوابق/ایجاد سابقه):
+
+    write_back_enabled: ثبت BusinessNote در پروندهٔ مشتری فعال است (پیش‌فرض
+        True). False = حالت فقط‌خواندنی قبلی (صف CRM ساخته می‌شود اما worker
+        چیزی در پیام‌گستر نمی‌نویسد).
+
+    sync_channels: کانال‌هایی که سابقه‌شان در پیام‌گستر ثبت می‌شود — «فقط و
+        فقط بله» (پیش‌فرض ``bale``). برای افزودن خانوادهٔ بله، ``bale_safir``
+        را هم بنویسید: ``SHM_CRM__SYNC_CHANNELS=bale,bale_safir``. سایر
+        کانال‌ها (ایتا/روبیکا/تلگرام/SMS) هرگز سینک نمی‌شوند حتی اگر اینجا
+        نوشته شوند (گاردِ خانوادهٔ بله در کد).
+
+    sync_inbound_enabled: پیام‌های «دریافتی» مشتری در بله هم سابقه شوند
+        (پیش‌فرض True). خروجی‌ها همیشه سابقه می‌شوند.
+
+    wsdl_url / api_mode / note_endpoint / crm_object_type_code: مسیر ثبت
+        یادداشت. REST اول امتحان می‌شود (note/create یا businessnote/create —
+        خودکار تشخیص داده می‌شود)؛ نصب‌های قدیمی‌ای که REST note ندارند با
+        SOAP (IBusinessNote.svc) ثبت می‌کنند — zeep باید نصب باشد
+        (extra ``crm``).
     """
 
     base_url: str = ""
@@ -155,6 +171,14 @@ class CrmSettings(BaseModel):
     verify_ssl: bool = True
     person_type_key: str = "person"
     timeout_s: float = 30.0
+    # ---- write (سابقهٔ بله در پروندهٔ مشتری) ----
+    write_back_enabled: bool = True
+    sync_channels: str = "bale"  # «فقط و فقط بله»
+    sync_inbound_enabled: bool = True
+    wsdl_url: str = ""
+    api_mode: str = "auto"  # auto | rest | soap
+    note_endpoint: str = ""
+    crm_object_type_code: str = ""
 
 
 class SmsIrSettings(_StartLinkMixin):

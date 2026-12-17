@@ -96,12 +96,63 @@ async def _cmd_crm_sync_worker(args: argparse.Namespace) -> None:
             file=sys.stderr,
         )
         sys.exit(2)
-    # ⭐ فقط‌خواندنی: سینک پیام‌گستر فقط می‌خواند. هیچ یادداشتی در پیام‌گستر ثبت
-    # نمی‌شود؛ صف crm_activity_sync خالی می‌ماند و این worker صرفاً ردیف‌های
-    # قدیمیِ صف را (در صورت وجود) با no-op تخلیه می‌کند — بدون فراخوانی پیام‌گستر.
+    # ⭐ سینک «سابقهٔ بله»: worker ردیف‌های صف crm_activity_sync را به‌صورت
+    # BusinessNote در پروندهٔ مشتری پیام‌گستر ثبت می‌کند (REST-first، SOAP
+    # پشبان؛ dedup با idempotency_key؛ FR-036: خطای CRM هرگز پیام را دوباره
+    # نمی‌فرستد). خاموش‌کردن نوشتن: SHM_CRM__WRITE_BACK_ENABLED=false.
     worker = CrmSyncWorker(pool, gateway, settings, resolver=resolver)
     try:
         await worker.run_forever()
+    finally:
+        await pool.close()
+
+
+async def _cmd_crm_backfill(args: argparse.Namespace) -> None:
+    """انتقال سوابق (backfill) — تاریخچهٔ بله → صف CRM → پروندهٔ مشتری پیام‌گستر."""
+    import sales_hub_messaging.db as db_mod
+    from sales_hub_messaging.crm_sync import backfill
+    from sales_hub_messaging.sending import outbox
+
+    settings = Settings()
+    security.init(settings.security.master_key)  # رمزگشایی handle مخاطبان
+    pool = await db_mod.create_pool(settings.database)
+    tenant_id = str(args.tenant)
+    # --channel فقط داخل خانوادهٔ بله معنا دارد (گاردِ «فقط و فقط بله» در
+    # gate_sync_channels اعمال می‌شود)؛ بدون آن، کانال‌های پیکربندی می‌آیند.
+    sync_channels = outbox.gate_sync_channels(args.channel or settings.crm.sync_channels)
+    try:
+        enqueued_outbound = await backfill.enqueue_outbound_history(
+            pool,
+            tenant_id,
+            days=args.days,
+            sync_channels=sync_channels,
+            batch_limit=args.batch,
+        )
+        enqueued_starts = (
+            await backfill.enqueue_start_history(
+                pool,
+                tenant_id,
+                days=args.days,
+                sync_channels=sync_channels,
+                batch_limit=args.batch,
+            )
+            if not args.no_starts
+            else 0
+        )
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "tenant_id": tenant_id,
+                    "days": args.days,
+                    "sync_channels": sorted(sync_channels),
+                    "enqueued_outbound": enqueued_outbound,
+                    "enqueued_starts": enqueued_starts,
+                    "note": "ثبت در پرونده توسط crm-sync-worker انجام می‌شود.",
+                },
+                ensure_ascii=False,
+            )
+        )
     finally:
         await pool.close()
 
@@ -280,6 +331,23 @@ def build_parser() -> argparse.ArgumentParser:
         "(tenant_crm_configs)؛ fallback به CRM سراسری برای مستأجر system",
     )
     p.set_defaults(func=_cmd_crm_sync_worker)
+
+    p = sub.add_parser(
+        "crm-backfill",
+        help="انتقال سوابق: تاریخچهٔ بله → صف CRM → پروندهٔ مشتری پیام‌گستر",
+    )
+    p.add_argument("--tenant", required=True, help="شناسهٔ مستأجر (UUID)")
+    p.add_argument("--days", type=int, default=30, help="بازهٔ سوابق (پیش‌فرض ۳۰ روز)")
+    p.add_argument(
+        "--channel",
+        default=None,
+        help="کانال — فقط داخل خانوادهٔ بله (پیش‌فرض: پیکربندی sync_channels)",
+    )
+    p.add_argument("--batch", type=int, default=500, help="سقف هر اجرا (پیش‌فرض ۵۰۰)")
+    p.add_argument(
+        "--no-starts", action="store_true", help="رخدادهای استارت را سابقه نکن"
+    )
+    p.set_defaults(func=_cmd_crm_backfill)
 
     p = sub.add_parser("reaper", help="جاروی صف (worker_lost / consent_revoked)")
     p.set_defaults(func=_cmd_reaper)

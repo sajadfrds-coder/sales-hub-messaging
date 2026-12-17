@@ -145,12 +145,13 @@ class CrmError(Exception):
 
 
 class CrmGateway(ABC):
-    """قرارداد **فقط‌خواندنی** CRM (پیام‌گستر).
+    """قرارداد CRM (پیام‌گستر) — خواندن اشخاص + ثبت «سابقهٔ بله» در پرونده.
 
-    ⭐ خواستهٔ کاربر: «سینک فقط بخواند، هیچ‌جا به پیام‌گستر دست نزند.» این
-    قرارداد هیچ متد نوشتن (``save_business_note``/ثبت یادداشت) declare نمی‌کند
-    — ساختاری غیرممکن است که چیزی در پیام‌گستر نوشته شود. فقط خواندن اشخاص
-    (مبنای سینک مخاطبین) و تأیید اتصال.
+    ⭐ سینک «سابقهٔ مکالمهٔ بله» (خواستهٔ کاربر: سنگین‌ترین آپدیتِ بله ↔
+    پیام‌گستر — انتقال سوابق/ایجاد سابقه در پروندهٔ مشتری): ``save_business_note``
+    دوباره بخشی از قرارداد است. فراخوانندهٔ آن فقط ``CrmSyncWorker`` (صف
+    ``crm_activity_sync``) است؛ قاعدهٔ طلایی FR-036 برقرار است: خطای CRM هرگز
+    باعث ارسال مجدد پیام نمی‌شود.
     """
 
     @abstractmethod
@@ -168,8 +169,24 @@ class CrmGateway(ABC):
         """جزئیات کامل یک شخص (PhoneContacts و…) — فقط خواندن."""
 
     @abstractmethod
+    async def save_business_note(
+        self,
+        *,
+        identity_id: str,
+        subject: str,
+        content: str,
+        crm_object_type_code: str | None = None,
+        dedup_marker: str | None = None,
+    ) -> str | None:
+        """ثبت یادداشت (سابقه) روی پروندهٔ هویت مشتری در پیام‌گستر.
+
+        ``dedup_marker``: نشانهٔ یکتا در انتهای Subject — retryهایِ بعد از
+        timeout یادداشت تکراری نمی‌سازند. CrmId ثبت‌شده برمی‌گردد (یا None).
+        """
+
+    @abstractmethod
     async def verify_connection(self) -> tuple[bool, str]:
-        """تأیید اتصال فقط‌خواندنی: auth + ping + شمارش اشخاص."""
+        """تأیید اتصال: auth + ping + شمارش اشخاص (REST) یا WSDL (SOAP)."""
 
     @abstractmethod
     async def close(self) -> None:

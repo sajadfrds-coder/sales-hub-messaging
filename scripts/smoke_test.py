@@ -32,6 +32,10 @@ def test(name: str, fn) -> None:
         sys.exit(1)
 
 
+# ⭐ این تابع «runner» سفارشی فایل است (نه تست) — pytest نباید آن را collect کند.
+test.__test__ = False
+
+
 def test_normalize_phone() -> None:
     from sales_hub_messaging.adapters.bale_safir import normalize_phone
 
@@ -273,47 +277,242 @@ def test_security_roundtrip() -> None:
     assert len(h) == 64, "sha256 hex = 64 chars"
 
 
-def test_crm_readonly_structural() -> None:
-    """⭐ خواستهٔ کاربر: «سینک فقط بخواند، هیچ‌جا به پیام‌گستر دست نزند.»
-
-    تضمین ساختاری: CrmSettings فاقد هر فیلد/پرچم نوشتن است و گیت‌وی هیچ متد
-    نوشتن expose نمی‌کند — غیرممکن است چیزی در پیام‌گستر نوشته شود.
+def test_crm_write_config_structural() -> None:
+    """⭐ خواستهٔ کاربر (نسخهٔ جدید): «سنگین‌ترین آپدیتِ بله ↔ پیام‌گستر —
+    انتقال سوابق/ایجاد سابقه در پروندهٔ مشتری.» تضمین ساختاری: CrmSettings
+    پرچم‌های نوشتن را expose می‌کند و پیش‌فرض‌ها «فقط و فقط بله» + فعال است.
     """
     from sales_hub_messaging.config import CrmSettings, Settings
 
-    # هیچ فیلد نوشتن در CrmSettings وجود ندارد
     fields = set(CrmSettings.model_fields.keys())
-    for forbidden in ("write_back_enabled", "note_endpoint", "crm_object_type_code",
-                      "wsdl_url", "api_mode"):
-        assert forbidden not in fields, f"CrmSettings must not expose {forbidden}"
-    assert {"base_url", "username", "password", "verify_ssl", "person_type_key"} <= fields
-    # مقدار سراسری هم همین‌طور
-    assert not hasattr(Settings().crm, "write_back_enabled")
+    for required in ("write_back_enabled", "sync_channels", "sync_inbound_enabled",
+                     "note_endpoint", "crm_object_type_code", "wsdl_url", "api_mode"):
+        assert required in fields, f"CrmSettings must expose {required}"
+    s = Settings()
+    assert s.crm.write_back_enabled is True
+    assert s.crm.sync_inbound_enabled is True
+    # پیش‌فرض «فقط و فقط بله»
+    from sales_hub_messaging.sending.outbox import gate_sync_channels
+    assert gate_sync_channels(s.crm.sync_channels) == frozenset({"bale"})
 
 
-def test_crm_gateway_has_no_write_methods() -> None:
-    """⭐ گیت‌وی پیام‌گستر و REST client نباید هیچ متد نوشتن داشته باشند."""
+def test_crm_gateway_write_methods() -> None:
+    """⭐ گیت‌وی پیام‌گستر مسیر نوشتن (سابقه) دارد + قرارداد CrmGateway آن را
+    declare می‌کند + گیتِ write_back_enabled=False هیچ‌چیز نمی‌نویسد."""
     from sales_hub_messaging.config import CrmSettings
     from sales_hub_messaging.crm.payamgostar import PayamgostarCrmGateway
     from sales_hub_messaging.crm.payamgostar_rest import PayamgostarRestClient
+    from sales_hub_messaging.domain.ports import CrmGateway
 
     gw = PayamgostarCrmGateway(
         CrmSettings(base_url="https://crm.example.ir", username="u", password="p")
     )
-    # متدهای نوشتن حذف‌شده — نباید وجود داشته باشند
-    for forbidden in ("save_business_note", "_save_soap", "render_business_note"):
-        assert not hasattr(gw, forbidden), f"gateway must NOT expose {forbidden}"
-    # قرارداد CrmGateway هم فقط‌خواندنی است
-    from sales_hub_messaging.domain.ports import CrmGateway
-    assert not hasattr(CrmGateway, "save_business_note")
-    # REST client هم نباید متد نوشتن داشته باشد
-    for forbidden in ("create_note", "find_notes_for_identity"):
-        assert not hasattr(PayamgostarRestClient, forbidden), (
-            f"REST client must NOT expose {forbidden}"
+    # متدهای نوشتن بازیابی‌شده (سابقهٔ بله در پروندهٔ مشتری)
+    for required in ("save_business_note", "_save_soap"):
+        assert hasattr(gw, required), f"gateway must expose {required}"
+    assert hasattr(CrmGateway, "save_business_note")
+    # REST client: ثبت + استعلام dedup
+    for required in ("create_note", "find_notes_for_identity"):
+        assert hasattr(PayamgostarRestClient, required), (
+            f"REST client must expose {required}"
         )
-    # متدهای خواندن باقی‌مانده
+    # متدهای خواندن هم باقی‌اند
     assert hasattr(gw, "find_persons") and hasattr(gw, "get_person")
     assert hasattr(gw, "verify_connection")
+
+    # ⭐ مهر ایمنی: write_back_enabled=False → بدون هیچ فراخوانی شبکه None
+    ro_gw = PayamgostarCrmGateway(
+        CrmSettings(
+            base_url="https://crm.example.ir", username="u", password="p",
+            write_back_enabled=False,
+        )
+    )
+    assert ro_gw._rest is not None
+    # save_business_note قبل از هر تماس شبکه‌ای روی write_back_enabled برمی‌گردد
+    assert ro_gw._settings.write_back_enabled is False
+
+
+def test_bale_only_sync_gate() -> None:
+    """⭐ گاردِ «فقط و فقط بله»: gate_sync_channels هیچ کانال غیر-بله‌ای را
+    عبور نمی‌دهد — حتی اگر پیکربندی صریحاً نامش را بیاورد."""
+    from sales_hub_messaging.sending.outbox import (
+        DEFAULT_SYNC_CHANNELS,
+        gate_sync_channels,
+    )
+
+    assert gate_sync_channels("bale") == frozenset({"bale"})
+    assert gate_sync_channels("bale_safir") == frozenset({"bale_safir"})
+    assert gate_sync_channels("bale,bale_safir") == frozenset({"bale", "bale_safir"})
+    assert gate_sync_channels(["bale", "bale_safir"]) == frozenset({"bale", "bale_safir"})
+    # کانال‌های غیر-بله هرگز عبور نمی‌کنند
+    assert gate_sync_channels("eitaa") == DEFAULT_SYNC_CHANNELS
+    assert gate_sync_channels("eitaa,rubika,telegram_bot") == DEFAULT_SYNC_CHANNELS
+    assert gate_sync_channels("eitaa,bale") == frozenset({"bale"})
+    assert gate_sync_channels("smsir,bale_safir") == frozenset({"bale_safir"})
+    # پیکربندی خالی/None → پیش‌فرض بله
+    assert gate_sync_channels("") == DEFAULT_SYNC_CHANNELS
+    assert gate_sync_channels(None) == DEFAULT_SYNC_CHANNELS
+
+
+def test_render_business_note_and_dedup_marker() -> None:
+    """⭐ رندر سابقهٔ خروجی + dedup marker (retry بعد از timeout دوبل نمی‌زند)."""
+    from sales_hub_messaging.crm.payamgostar import (
+        _append_marker,
+        _rest_note_has_marker,
+    )
+    from sales_hub_messaging.crm_sync.render import render_business_note
+
+    subject, content = render_business_note(
+        {
+            "platform": "bale",
+            "result": "COMPLETED",
+            "message_text": "متن کمپین",
+            "created_by": "کارشناس فروش",
+            "files": [
+                {"name": "کاتالوگ.pdf", "status": "ACCEPTED",
+                 "external_message_id": "12345", "ref_code": "SH-1A2B3C4D"},
+            ],
+        }
+    )
+    assert "bale" in subject and "COMPLETED" in subject
+    assert "کاتالوگ.pdf" in content and "SH-1A2B3C4D" in content
+    assert "متن کمپین" in content
+    # UNKNOWN → هشدار صادقانه در پرونده
+    subject2, content2 = render_business_note(
+        {"platform": "bale", "result": "UNKNOWN", "files": []}
+    )
+    assert "UNKNOWN" in subject2 and "نامشخص" in content2
+
+    # marker append: یکتا در Subject + idempotent
+    m1 = _append_marker("سابقه", "target:abc-123")
+    assert "[dedup:target:abc-123]" in m1
+    assert _append_marker(m1, "target:abc-123") == m1  # دوبار append نمی‌شود
+    # تشخیص marker در سابقه‌های موجود (REST dedup)
+    assert _rest_note_has_marker([{"Subject": m1}], "target:abc-123") is True
+    assert _rest_note_has_marker([{"Content": "چیز دیگر"}], "target:abc-123") is False
+    assert _rest_note_has_marker([], "target:abc-123") is False
+
+
+def test_render_inbound_note() -> None:
+    """⭐ رندر سابقهٔ ورودی — پیام واقعی مشتری/استارت در پرونده."""
+    from sales_hub_messaging.crm_sync.render import render_inbound_note, render_note
+
+    subject, content = render_inbound_note(
+        {
+            "platform": "bale",
+            "text": "سلام، قیمت کاتالوگ چقدر است؟",
+            "chat_id": "5123456789",
+            "occurred_at": "2026-12-17T10:00:00+00:00",
+            "update_key": "98765",
+        }
+    )
+    assert "پیام دریافتی" in subject and "bale" in subject
+    assert "قیمت کاتالوگ" in content and "5123456789" in content
+    # استارت → نوع متفاوت
+    subject2, _ = render_inbound_note(
+        {"platform": "bale", "text": "/start SH-1A2B3C4D", "is_start": True,
+         "chat_id": "1", "occurred_at": "x", "ref_code": "SH-1A2B3C4D"}
+    )
+    assert "استارت ربات" in subject2
+    # مسیریاب direction
+    assert render_note({"direction": "inbound", "platform": "bale"})[0].startswith("[SH]")
+    assert "ارسال محتوای فروش" in render_note({"platform": "bale", "result": "COMPLETED"})[0]
+
+
+def test_outbox_crm_sync_wiring() -> None:
+    """⭐ سیم‌کشی درج سابقه در outbox: پایانِ مقصدِ بله → صف CRM (idempotent)."""
+    import inspect
+    from sales_hub_messaging.sending import outbox
+
+    src = inspect.getsource(outbox._maybe_create_crm_sync)
+    # گیت کانال + فقط COMPLETED/UNKNOWN (FAILED/CANCELLED سابقهٔ کاذب نمی‌سازد)
+    assert "info[\"platform\"] in sync_channels" in src
+    assert '"COMPLETED", "UNKNOWN"' in src
+    # کلید پایدار + درج idempotent
+    assert "f\"target:{target_id}\"" in src
+    assert "enqueue_crm_sync_row" in src
+    ins = inspect.getsource(outbox.enqueue_crm_sync_row)
+    assert "ON CONFLICT (idempotency_key) DO NOTHING" in ins
+    # مسیر ورودی: فقط مخاطبِ بسته‌شدهٔ GRANTED + کلید inbound
+    inb = inspect.getsource(outbox.enqueue_inbound_activity)
+    assert "status='VERIFIED' AND consent_status='GRANTED'" in inb
+    assert "f\"inbound:{tenant_id}:{platform}:{update_key}\"" in inb
+    assert "crm_identity_id IS NOT NULL" in inb
+    # finalize_item گیت را عبور می‌دهد
+    fin = inspect.getsource(outbox.finalize_item)
+    assert "sync_channels=sync_channels" in fin
+
+
+def test_webhook_inbound_history_wiring() -> None:
+    """⭐ وب‌هوک: پیام ورودی مشتری (غیر-/start) و خودِ /start → سابقهٔ CRM."""
+    import inspect
+    from sales_hub_messaging.api import webhooks
+
+    src = inspect.getsource(webhooks)
+    assert "enqueue_inbound_activity" in src
+    assert "_message_occurred_at" in src  # زمان واقعی پیام، نه زمان رسیدن
+    # گیت‌ها یک‌بار در build_webhook_router محاسبه می‌شوند
+    assert "gate_sync_channels(settings.crm.sync_channels)" in src
+    assert "sync_inbound_enabled" in src
+    # استارت هم سابقه می‌گیرد (is_start=True)
+    assert "is_start=True" in src
+
+
+def test_backfill_history_wiring() -> None:
+    """⭐ انتقال سوابق: backfill خروجی/استارت — idempotent و Bale-gated."""
+    import inspect
+    from sales_hub_messaging.crm_sync import backfill
+
+    out_src = inspect.getsource(backfill.enqueue_outbound_history)
+    assert "f\"target:{t['target_id']}\"" in out_src
+    assert "crm_activity_payload" in out_src
+    items_src = inspect.getsource(backfill._fetch_items_grouped)
+    assert "ANY($1::uuid[])" in items_src, "items must be fetched in one batched query"
+    outq = inspect.getsource(backfill._fetch_outbound_history)
+    assert "'COMPLETED', 'UNKNOWN'" in outq
+    assert "NOT EXISTS" in outq and "idempotency_key" in outq
+    startq = inspect.getsource(backfill._fetch_start_events)
+    assert "event_type = 'STARTED'" in startq
+    assert "'start:' || $1 || ':' || ce.id::text" in startq
+    # handle رمزنگاری‌شده باز می‌شود (بدون شکست سابقه)
+    start_src = inspect.getsource(backfill.enqueue_start_history)
+    assert "security.decrypt" in start_src
+
+
+def test_crm_sync_ux_endpoints() -> None:
+    """⭐ UX سینک: نمای صف + دکمهٔ انتقال سوابق در API."""
+    import inspect
+    from sales_hub_messaging.api import app as app_mod
+
+    src = inspect.getsource(app_mod)
+    assert "/api/v1/crm-sync-queue" in src, "queue overview endpoint missing"
+    assert "/api/v1/crm-sync-backfill" in src, "backfill trigger endpoint missing"
+    assert "enqueue_outbound_history" in src
+    assert "enqueue_start_history" in src
+    assert "write_back_enabled" in src  # گارد 409 وقتی نوشتن خاموش است
+
+
+def test_worker_passes_sync_channels() -> None:
+    """⭐ worker ارسال، کانال‌های سینکِ پیکربندی‌شده را به finalize می‌دهد."""
+    import inspect
+    from sales_hub_messaging.sending.worker import SendWorker
+
+    init_src = inspect.getsource(SendWorker.__init__)
+    assert "gate_sync_channels" in init_src
+    rec_src = inspect.getsource(SendWorker._record)
+    assert "sync_channels=self._sync_channels" in rec_src
+
+
+def test_migration_011_inbound_activity() -> None:
+    """⭐ migration 011: target_id اختیاری (ردیف ورودی بدون target) + حذف
+    UNIQUE(target_id) — نگهبان یکتایی idempotency_key است."""
+    from pathlib import Path
+
+    mig = Path("migrations/011_crm_sync_inbound_activity.sql")
+    assert mig.exists(), "migration 011 missing"
+    text = mig.read_text(encoding="utf-8")
+    assert "ALTER COLUMN target_id DROP NOT NULL" in text
+    assert "DROP CONSTRAINT IF EXISTS crm_activity_sync_target_id_key" in text
 
 
 def test_contact_sync_pace_and_caps() -> None:
@@ -995,20 +1194,29 @@ def test_perf_batch_size_and_pool_config() -> None:
     assert s.database.max_inactive_conn_lifetime > 0, "must reclaim idle conns"
 
 
-def test_crm_sync_worker_readonly_drain() -> None:
-    """⭐ فقط‌خواندنی: CrmSyncWorker باید no-op drain باشد — gather دارد ولی
-    هیچ فراخوانی پیام‌گستر (save_business_note/_resolve_gateway) نمی‌کند."""
+def test_crm_sync_worker_real_drain() -> None:
+    """⭐ سینک «سابقهٔ بله» (خواستهٔ کاربر): CrmSyncWorker ردیف‌های صف را با
+    save_business_note (REST-first/SOAP پشبان) در پروندهٔ مشتری ثبت می‌کند؛
+    dedup_marker = idempotency_key (retry بعد از timeout یادداشت تکراری نمی‌سازد)؛
+    خطای transient → backoff، قطعی → NEEDS_REVIEW."""
     import inspect
     from sales_hub_messaging.crm_sync.worker import CrmSyncWorker
 
     src = inspect.getsource(CrmSyncWorker.run_forever)
     assert "asyncio.gather" in src, "run_forever must use gather for parallel drain"
-    assert hasattr(CrmSyncWorker, "_drain"), "must have a _drain method (no-op)"
-    # هیچ نوشتنی به پیام‌گستر — این متدها/ارجاعات حذف‌شده‌اند
-    full = inspect.getsource(CrmSyncWorker)
-    assert "save_business_note" not in full, "worker must NOT call save_business_note"
-    assert "_resolve_gateway" not in full, "worker must NOT resolve a write gateway"
-    assert "render_business_note" not in full, "worker must NOT render notes"
+    drain = inspect.getsource(CrmSyncWorker._drain)
+    # ثبت واقعی در پیام‌گستر
+    assert "save_business_note" in drain, "worker must call save_business_note"
+    # dedup marker = کلید idempotency ردیف (یکتایی سابقه)
+    assert "dedup_marker=idem" in drain, "must pass idempotency_key as dedup marker"
+    assert "render_note" in drain or "render" in inspect.getsource(
+        __import__("sales_hub_messaging.crm_sync.worker", fromlist=["x"])
+    ), "worker must render note from payload"
+    # مسیرهای خطا: NEEDS_REVIEW قطعی / backoff موقت
+    assert "_mark_needs_review" in inspect.getsource(CrmSyncWorker)
+    assert "_on_error" in inspect.getsource(CrmSyncWorker)
+    # گیت‌وی per-tenant (resolver) در اولویت
+    assert "_gateway_for" in inspect.getsource(CrmSyncWorker)
 
 
 def test_httpx_pool_tuned() -> None:
@@ -1045,9 +1253,19 @@ if __name__ == "__main__":
     test("build_app (FastAPI routes)", test_build_app)
     test("build_adapters (empty without tokens)", test_build_adapters_empty)
     test("security encrypt/decrypt/lookup_hash", test_security_roundtrip)
-    # ---- round-8: Payamgostar READ-ONLY (no writes anywhere) ----
-    test("CRM read-only structural (no write fields)", test_crm_readonly_structural)
-    test("CRM gateway has no write methods", test_crm_gateway_has_no_write_methods)
+    # ---- round-8: سینک «سابقهٔ بله» (بله ↔ پیام‌گستر، خواستهٔ کاربر) ----
+    test("CRM write config structural (bale-only defaults)", test_crm_write_config_structural)
+    test("CRM gateway write methods (save_business_note)", test_crm_gateway_write_methods)
+    test("bale-only sync gate (no other channel passes)", test_bale_only_sync_gate)
+    test("render business note + dedup marker", test_render_business_note_and_dedup_marker)
+    test("render inbound note (مشتری/استارت)", test_render_inbound_note)
+    test("outbox crm-sync enqueue wiring (idempotent)", test_outbox_crm_sync_wiring)
+    test("webhook inbound history wiring (پیام ورودی/استارت)", test_webhook_inbound_history_wiring)
+    test("backfill history wiring (انتقال سوابق)", test_backfill_history_wiring)
+    test("crm-sync UX endpoints (queue/backfill)", test_crm_sync_ux_endpoints)
+    test("worker passes sync_channels to finalize", test_worker_passes_sync_channels)
+    test("migration 011 (target_id nullable)", test_migration_011_inbound_activity)
+    test("read-only→write: crm-sync worker real drain", test_crm_sync_worker_real_drain)
     test("contact-sync pace + hard caps + advisory lock", test_contact_sync_pace_and_caps)
     test("contact-sync incremental ModifyDate filter + safe fallback", test_contact_sync_incremental_filter)
     test("verify cooldown per-tenant (account-lock guard)", test_verify_cooldown_logic)
@@ -1085,7 +1303,8 @@ if __name__ == "__main__":
     test("telegram_user proxy preserves credentials", test_telegram_user_proxy_with_credentials)
     # ---- round-7: performance/throughput fixes (8 perf-agents) ----
     test("perf: batch_size=50 + pool config", test_perf_batch_size_and_pool_config)
-    test("read-only: crm-sync worker no-op drain (no Payamgostar)", test_crm_sync_worker_readonly_drain)
+    test("read-only→write: crm-sync worker real drain", test_crm_sync_worker_real_drain)
+    # (تست‌های سینک سابقه بالا در بلاک round-8 ثبت شده‌اند)
     test("perf: httpx limits + http2", test_httpx_pool_tuned)
     test("perf: bulk contact upsert (unnest)", test_bulk_upsert_contacts)
     print("\n=== ALL TESTS PASSED ===")

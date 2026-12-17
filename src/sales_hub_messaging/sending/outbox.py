@@ -77,6 +77,153 @@ def decide_target_status(item_statuses: list[str]) -> str:
     return "FAILED"
 
 
+# ------------------------------------------------------------------------------
+# سینک «سابقهٔ بله» در پروندهٔ مشتری پیام‌گستر (crm_activity_sync)
+# ------------------------------------------------------------------------------
+
+#: خانوادهٔ کانال‌های بله — تنها خانواده‌ای که مجاز به سینک سابقه است.
+#: ⭐ خواستهٔ کاربر: «فقط و فقط بله» — گاردِ سخت در کد؛ حتی اگر پیکربندی
+#: کانال دیگری (ایتا/روبیکا/تلگرام/SMS) را فهرست کند، سینک نمی‌شود.
+BALE_FAMILY_SYNC_CHANNELS: frozenset[str] = frozenset({"bale", "bale_safir"})
+
+#: پیش‌فرضِ سینک: فقط کانال پیام‌رسان بله (گفتگوی دوطرفهٔ واقعی).
+DEFAULT_SYNC_CHANNELS: frozenset[str] = frozenset({"bale"})
+
+
+def gate_sync_channels(requested: str | list[str] | None) -> frozenset[str]:
+    """فهرست کانال‌های درخواستی × خانوادهٔ بله — گاردِ «فقط و فقط بله».
+
+    ورودی رشتهٔ کاما-جداشده (پیکربندی) یا لیست؛ خروجی فقط عضوهای معتبرِ
+    خانوادهٔ بله. هیچ کانال دیگری هرگز عبور نمی‌کند.
+    """
+    if not requested:
+        return DEFAULT_SYNC_CHANNELS
+    parts = requested.split(",") if isinstance(requested, str) else list(requested)
+    allowed = {p.strip().lower() for p in parts if p and p.strip()}
+    return frozenset(allowed & BALE_FAMILY_SYNC_CHANNELS) or DEFAULT_SYNC_CHANNELS
+
+
+def crm_activity_payload(
+    *,
+    platform: str,
+    result: str,
+    message_text: str,
+    created_by: str | None,
+    crm_opportunity_id: str | None,
+    items: list[asyncpg.Record],
+) -> dict[str, Any]:
+    """payload استاندارد سابقهٔ «خروجی» — قرارداد مشترک live/backfill/worker."""
+    return {
+        "direction": "outbound",
+        "marker": "SH",
+        "platform": platform,
+        "result": result,
+        "message_text": message_text or "",
+        "created_by": created_by or "",
+        "crm_opportunity_id": crm_opportunity_id or "",
+        "files": [
+            {
+                "name": i["file_name"],
+                "status": i["status"],
+                "external_message_id": i["external_message_id"],
+                "ref_code": i["ref_code"],
+            }
+            for i in items
+        ],
+    }
+
+
+async def enqueue_crm_sync_row(
+    conn: asyncpg.Connection,
+    *,
+    tenant_id: str,
+    idempotency_key: str,
+    crm_identity_id: str,
+    payload: dict[str, Any],
+    target_id: str | None = None,
+) -> bool:
+    """درج یک ردیف سابقه در صف ``crm_activity_sync`` (idempotent).
+
+    ``ON CONFLICT (idempotency_key) DO NOTHING``: تکرارِ finalize/webhook/
+    backfill هرگز ردیف دوباره نمی‌سازد — کلیدِ پایدار تنها نگهبان یکتایی است
+    (بعد از migration 011 که UNIQUE(target_id) برداشته شد تا ردیف‌های «ورودی»
+    بدون target هم ممکن شوند). True = ردیف جدید درج شد.
+    """
+    inserted = await conn.fetchval(
+        """
+        INSERT INTO crm_activity_sync
+            (tenant_id, target_id, idempotency_key, crm_identity_id, payload)
+        VALUES ($1, $2::uuid, $3, $4, $5::jsonb)
+        ON CONFLICT (idempotency_key) DO NOTHING
+        RETURNING id
+        """,
+        tenant_id,
+        target_id,
+        idempotency_key,
+        crm_identity_id,
+        json.dumps(payload, ensure_ascii=False, default=str),
+    )
+    return inserted is not None
+
+
+async def enqueue_inbound_activity(
+    pool: asyncpg.Pool,
+    *,
+    tenant_id: str,
+    platform: str,
+    handle: str,
+    update_key: str,
+    text: str,
+    chat_id: str,
+    occurred_at: str,
+    ref_code: str | None = None,
+    is_start: bool = False,
+) -> bool:
+    """ثبت «سابقهٔ ورودی» (پیام دریافتی مشتری در بله) در صف CRM.
+
+    ⭐ این سابقه‌ها مهم‌ترین بخش پروندهٔ مشتری‌اند: سؤال/پاسخ واقعی مشتری که
+    تا امروز فقط /start هندل می‌شد و هیچ ردی از متن پیام‌هایش در CRM نبود.
+
+    فقط مخاطبِ «بسته‌شده» (VERIFIED + GRANTED + crm_identity_id ثبت‌شده)
+    سابقه می‌گیرد؛ پیام از چت ناشناس/بدون رضایت ثبت نمی‌شود (هم‌راستا با
+    قواعد compliance ارسال). تکرارِ تحویل وب‌هوک با کلید
+    ``inbound:{tenant}:{platform}:{update_key}`` دفع می‌شود.
+    """
+    handle_hash = security.lookup_hash(handle)
+    async with pool.acquire() as conn:
+        contact = await conn.fetchrow(
+            """
+            SELECT id, crm_identity_id FROM customer_messenger_contacts
+            WHERE tenant_id=$1 AND platform=$2 AND handle_hash=$3
+              AND status='VERIFIED' AND consent_status='GRANTED'
+              AND crm_identity_id IS NOT NULL
+            """,
+            tenant_id,
+            platform,
+            handle_hash,
+        )
+        if contact is None:
+            return False
+        payload = {
+            "direction": "inbound",
+            "marker": "SH",
+            "platform": platform,
+            "text": (text or "").strip(),
+            "chat_id": chat_id,
+            "update_key": update_key,
+            "occurred_at": occurred_at,
+            "ref_code": ref_code or "",
+            "is_start": is_start,
+        }
+        return await enqueue_crm_sync_row(
+            conn,
+            tenant_id=tenant_id,
+            idempotency_key=f"inbound:{tenant_id}:{platform}:{update_key}",
+            crm_identity_id=contact["crm_identity_id"],
+            payload=payload,
+        )
+
+
 # --------------------------------------------------------------------------- contacts
 
 
@@ -547,12 +694,13 @@ async def finalize_item(
     external_message_id: str | None,
     error_class: str | None,
     error_code: str | None,
+    sync_channels: frozenset[str] = DEFAULT_SYNC_CHANNELS,
 ) -> None:
     """نهایی‌سازی آیتم (ACCEPTED/FAILED/UNKNOWN) و به‌روزرسانی وضعیت مقصد/درخواست.
 
-    ⭐ فقط‌خواندنی (خواستهٔ کاربر): هیچ ردیفی در ``crm_activity_sync`` درج نمی‌شود
-    و هیچ‌چیز در پیام‌گستر نوشته نمی‌شود — ``_maybe_create_crm_sync`` فقط وضعیت
-    target/request را به‌روز می‌کند.
+    ⭐ سینک «سابقهٔ بله» در پروندهٔ مشتری پیام‌گستر: پایانِ مقصد (همهٔ آیتم‌های
+    آن پایانی) یک ردیف در ``crm_activity_sync`` درج می‌کند (فقط خانوادهٔ بله،
+    فقط COMPLETED/UNKNOWN) تا CrmSyncWorker آن را در پروندهٔ مشتری ثبت کند.
 
     ⭐ مالکیت و سلسله‌مراتب تصمیم: به‌روزرسانی فقط وقتی ردیف هنوز ``SENDING``
     باشد یا reaper آن را به ``UNKNOWN`` (worker_lost) برده باشد اعمال می‌شود.
@@ -587,19 +735,27 @@ async def finalize_item(
             error_code,
         )
         if target_id is not None:
-            await _maybe_create_crm_sync(conn, target_id)
+            await _maybe_create_crm_sync(conn, target_id, sync_channels=sync_channels)
 
 
 async def _maybe_create_crm_sync(
     conn: asyncpg.Connection,
     target_id: str,
+    *,
+    sync_channels: frozenset[str] = DEFAULT_SYNC_CHANNELS,
 ) -> None:
-    """به‌روزرسانی وضعیت مقصد/درخواست وقتی همهٔ فایل‌های مقصد پایانی شده‌اند.
+    """پایانِ مقصد → به‌روزرسانی وضعیت + درج «سابقهٔ بله» در صف CRM.
 
-    ⭐ فقط‌خواندنی (خواستهٔ کاربر): این تابع **دیگر ردیفی در
-    ``crm_activity_sync`` درج نمی‌کند** — هیچ یادداشتی در پیام‌گستر ثبت نمی‌شود.
-    صف CRM خالی می‌ماند. تنها کاری می‌کند، به‌روزرسانی وضعیت target/request
-    به COMPLETED/FAILED است (در DB خودمان) تا درخواست به وضعیت پایانی برسد.
+    ⭐ سینک «سابقهٔ بله» در پروندهٔ مشتری پیام‌گستر (خواستهٔ کاربر: انتقال
+    سوابق/ایجاد سابقه — فقط و فقط بله): وقتی همهٔ فایل‌های مقصد پایانی شدند و
+    نتیجه COMPLETED/UNKNOWN است، یک ردیف در ``crm_activity_sync`` درج می‌شود
+    (کلید ``target:{target_id}``؛ تکرار با ON CONFLICT دفع می‌شود). CrmSyncWorker
+    آن را به‌صورت BusinessNote در پروندهٔ مشتری ثبت می‌کند. FAILED سابقه
+    نمی‌گیرد (پیام نرفته؛ سابقهٔ کاذب در پرونده نمی‌خواهیم).
+
+    گاردِ کانال: فقط خانوادهٔ بله و فقط عضوهای ``sync_channels`` (پیش‌فرض
+    ``bale``). ``sync_channels`` از پیکربندی (settings.crm.sync_channels)
+    توسط worker می‌آید؛ reaper با پیش‌فرض کار می‌کند.
 
     ⭐ مالکیت و سلسله‌مراتب تصمیم (در finalize_item اعمال می‌شود): به‌روزرسانی
     فقط وقتی ردیف هنوز ``SENDING`` باشد یا reaper آن را به ``UNKNOWN``
@@ -625,7 +781,9 @@ async def _maybe_create_crm_sync(
 
     info = await conn.fetchrow(
         """
-        SELECT t.id AS target_id, t.platform, r.id AS request_id,
+        SELECT t.id AS target_id, t.platform, t.caption, t.kind,
+               t.created_at AS target_created_at,
+               r.id AS request_id,
                r.idempotency_key, r.crm_identity_id AS request_identity,
                c.crm_identity_id AS contact_identity,
                r.crm_opportunity_id, r.message_text, r.created_by, r.tenant_id
@@ -653,6 +811,30 @@ async def _maybe_create_crm_sync(
         target_id,
         target_status,
     )
+
+    # ⭐ درج «سابقهٔ بله» در صف CRM — فقط خانوادهٔ بله (گاردِ «فقط و فقط بله»)
+    # و فقط نتیجهٔ قطعی/نامشخص (COMPLETED/UNKNOWN). FAILED سابقه نمی‌گیرد
+    # (پیام نرفته) و CANCELLED هم (لغو رضایت/dedup — تاریخچهٔ کاذب ممنوع).
+    if info["platform"] in sync_channels and target_status in ("COMPLETED", "UNKNOWN"):
+        identity = info["contact_identity"] or info["request_identity"]
+        if identity:
+            await enqueue_crm_sync_row(
+                conn,
+                tenant_id=str(info["tenant_id"]),
+                idempotency_key=f"target:{target_id}",
+                crm_identity_id=str(identity),
+                payload=crm_activity_payload(
+                    platform=info["platform"],
+                    result=target_status,
+                    # caption متنِ نهاییِ ارسالی (شامل کد پیگیری) است —
+                    # خواناترین محتوا برای پرونده؛ fallback متن خام درخواست.
+                    message_text=info["caption"] or info["message_text"] or "",
+                    created_by=info["created_by"],
+                    crm_opportunity_id=info["crm_opportunity_id"],
+                    items=items,
+                ),
+                target_id=str(target_id),
+            )
 
     # وضعیت کل درخواست
     all_targets = await conn.fetch(
@@ -690,10 +872,11 @@ async def requeue_stuck_items(
     چون نمی‌دانیم درخواست به API رسیده یا نه، محافظه‌کارانه UNKNOWN
     ثبت می‌شود (نه PENDING) تا ارسال مجدد خودکار رخ ندهد (FR-032).
 
-    ⭐ فقط‌خواندنی: هیچ ردیفی در ``crm_activity_sync`` ساخته نمی‌شود؛
-    ``_maybe_create_crm_sync`` فقط وضعیت target/request را به‌روز می‌کند.
-    اگر worker کند در نهایت نتیجهٔ واقعی را گزارش دهد، finalize ردیف UNKNOWN
-    را به نتیجهٔ قطعی بازنویسی و وضعیت را نهایی می‌کند.
+    ⭐ سینک «سابقهٔ بله»: پایانِ مقصدِ UNKNOWN (داخل ``_maybe_create_crm_sync``)
+    یک ردیف سابقه در صف CRM می‌سازد (فقط خانوادهٔ بله) — سابقه با هشدار
+    «نامشخص» در پرونده می‌نشیند. اگر worker کند در نهایت نتیجهٔ واقعی را
+    گزارش دهد، finalize ردیف UNKNOWN را به نتیجهٔ قطعی بازنویسی و وضعیت را
+    نهایی می‌کند.
 
     ⭐ ``batch_limit``: هر sweep تنها این تعداد ردیف را در یک تراکنش می‌بندد تا
     در انبوهی از ردیف‌های گیر‌کرده (مثلاً بعد از قطعی طولانی worker) یک تراکنش
@@ -729,8 +912,9 @@ async def cancel_items_for_revoked_contacts(
     """سپردن آیتم‌های PENDING مشتریانی که رضایتشان لغو شده → CANCELLED.
 
     پس از CANCELLED، اگر مقصد دیگر آیتمِ باز نداشته باشد، وضعیت target/request
-    به‌روز می‌شود تا درخواست به وضعیت پایانی برسد. ⭐ فقط‌خواندنی: هیچ ردیفی
-    در ``crm_activity_sync`` ساخته نمی‌شود.
+    به‌روز می‌شود تا درخواست به وضعیت پایانی برسد. ⭐ سابقهٔ CRM: مقصدِ
+    همه-CANCELLED هرگز ردیف سابقه نمی‌گیرد (گیت COMPLETED/UNKNOWN در
+    ``_maybe_create_crm_sync``) — لغو رضایت تاریخچهٔ کاذب در پرونده نمی‌سازد.
     """
     async with pool.acquire() as conn, conn.transaction():
         # ⭐ رفع باگ: نسخهٔ قبلی UPDATE بدون LIMIT بود — لغو رضایت یک مخاطب با

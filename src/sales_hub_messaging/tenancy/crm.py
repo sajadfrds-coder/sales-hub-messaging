@@ -76,6 +76,23 @@ class TenantCrmResolver:
                         verify_ssl=config.get("verify_ssl", True),
                         person_type_key=config.get("person_type_key", "person"),
                         timeout_s=self._settings.crm.timeout_s,
+                        # ⭐ سینک سابقهٔ بله: فیلدهای نوشتنی per-tenant — مسیر/سبک
+                        # ثبت یادداشت و کلیدهای سینک می‌توانند به‌ازای هر مستأجر
+                        # متفاوت باشند (نصب‌های مختلف پیام‌گستر). اگر مستأجر
+                        # تنظیم نکرده باشد، پیش‌فرض سراسری می‌آید.
+                        write_back_enabled=config.get(
+                            "write_back_enabled", self._settings.crm.write_back_enabled
+                        ),
+                        sync_channels=config.get(
+                            "sync_channels", self._settings.crm.sync_channels
+                        ),
+                        sync_inbound_enabled=config.get(
+                            "sync_inbound_enabled", self._settings.crm.sync_inbound_enabled
+                        ),
+                        wsdl_url=config.get("wsdl_url", ""),
+                        api_mode=config.get("api_mode", self._settings.crm.api_mode),
+                        note_endpoint=config.get("note_endpoint", ""),
+                        crm_object_type_code=config.get("crm_object_type_code", ""),
                     )
                 )
             elif tenant_id == SYSTEM_TENANT_ID and self._settings.crm.base_url:

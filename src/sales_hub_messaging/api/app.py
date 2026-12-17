@@ -21,6 +21,7 @@ from sales_hub_messaging import security
 from sales_hub_messaging.api.onboarding import build_onboarding_router
 from sales_hub_messaging.api.webhooks import build_webhook_router
 from sales_hub_messaging.config import Settings
+from sales_hub_messaging.crm_sync import backfill
 from sales_hub_messaging.domain.enums import Channel, ConsentEventType
 from sales_hub_messaging.sending import campaign, outbox
 from sales_hub_messaging.tenancy.store import SYSTEM_TENANT_ID, TenantNotFound, authenticate_api_key
@@ -343,6 +344,83 @@ def build_app(settings: Settings | None = None) -> FastAPI:
             "crm_note_id": row["crm_note_id"],
             "last_error": row["last_error"],
             "done_at": row["done_at"].isoformat() if row["done_at"] else None,
+        }
+
+    # ------------------------------------------------------------------
+    # UX سینک «سابقهٔ بله» (بله ↔ پیام‌گستر): دید وضعیت صف + دکمهٔ انتقال سوابق
+    # ------------------------------------------------------------------
+
+    @app.get("/api/v1/crm-sync-queue", tags=["crm"])
+    async def crm_sync_queue(_: None = Depends(require_token)) -> dict[str, Any]:
+        """نمای کلی صف سابقه — تعداد هر وضعیت + قدیمی‌ترین PENDING + خطای اخیر.
+
+        پاسخ مستقیم برای نمایش در پنل: کارشناس یک‌نگاهی می‌فهمد سینک سالم است
+        یا چیزی NEEDS_REVIEW شده (نیاز به بررسی دستی).
+        """
+        async with app.state.pool.acquire() as conn:
+            counts = await conn.fetch(
+                "SELECT status, count(*) AS n FROM crm_activity_sync GROUP BY status"
+            )
+            oldest = await conn.fetchval(
+                "SELECT min(next_attempt_at) FROM crm_activity_sync "
+                "WHERE status='PENDING'"
+            )
+            last_error = await conn.fetchval(
+                "SELECT last_error FROM crm_activity_sync "
+                "WHERE last_error IS NOT NULL ORDER BY updated_at DESC LIMIT 1"
+            )
+        by_status = {r["status"]: r["n"] for r in counts}
+        return {
+            "by_status": by_status,
+            "pending": by_status.get("PENDING", 0),
+            "needs_review": by_status.get("NEEDS_REVIEW", 0),
+            "synced": by_status.get("SYNCED", 0),
+            "oldest_pending_at": oldest.isoformat() if oldest else None,
+            "last_error": (last_error or "")[:300] or None,
+            "sync_channels": sorted(outbox.gate_sync_channels(settings.crm.sync_channels)),
+            "write_enabled": bool(settings.crm.write_back_enabled),
+        }
+
+    @app.post("/api/v1/crm-sync-backfill", status_code=202, tags=["crm"])
+    async def crm_sync_backfill(
+        body: dict[str, Any], requester: Requester = Depends(require_requester)
+    ) -> dict[str, Any]:
+        """«انتقال سوابق» — بازپخش تاریخچهٔ بله در پروندهٔ مشتری پیام‌گستر.
+
+        body: {"days": 30, "include_starts": true}
+        خروجی: تعداد سابقه‌های تازه‌صف‌شده (خروجی + استارت). اجرای مکرر بی‌خطر
+        است (idempotency_key پایدار؛ تکرار دفع می‌شود).
+        """
+        tenant_id = SYSTEM_TENANT_ID if requester.admin else requester.tenant_id
+        try:
+            days = int(body.get("days", 30))
+            include_starts = bool(body.get("include_starts", True))
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(422, f"بدنهٔ درخواست نامعتبر: {exc}") from exc
+        if not settings.crm.write_back_enabled:
+            raise HTTPException(
+                409,
+                "سینک نوشتنی پیام‌گستر غیرفعال است (write_back_enabled=false)؛ "
+                "سوابق صف می‌شوند اما worker چیزی در CRM ثبت نمی‌کند.",
+            )
+        sync_channels = outbox.gate_sync_channels(settings.crm.sync_channels)
+        enqueued_outbound = await backfill.enqueue_outbound_history(
+            app.state.pool, tenant_id, days=days, sync_channels=sync_channels
+        )
+        enqueued_starts = (
+            await backfill.enqueue_start_history(
+                app.state.pool, tenant_id, days=days, sync_channels=sync_channels
+            )
+            if include_starts
+            else 0
+        )
+        return {
+            "ok": True,
+            "tenant_id": tenant_id,
+            "days": days,
+            "enqueued_outbound": enqueued_outbound,
+            "enqueued_starts": enqueued_starts,
+            "note": "ثبت واقعی در پرونده توسط crm-sync-worker انجام می‌شود.",
         }
 
     @app.get("/api/v1/payload-example", tags=["docs"], include_in_schema=False)

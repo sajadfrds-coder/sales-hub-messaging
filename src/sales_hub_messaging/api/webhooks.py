@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import secrets
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, Request
@@ -75,6 +76,11 @@ def _get_limiter(request: Request) -> RateLimiter:
 def build_webhook_router(pool: Any, settings: Settings) -> APIRouter:
     """Router وب‌هوک — بدون احراز هویت هدری؛ رازِ یکتا «در مسیر» است."""
     router = APIRouter(prefix="/api/v1/webhooks", tags=["webhooks"])
+    # ⭐ سینک «سابقهٔ بله» در پروندهٔ مشتری پیام‌گستر: گیت‌ها یک‌بار در ساختِ
+    # router محاسبه می‌شوند (پیکربندی ایستا): فقط خانوادهٔ بله (گاردِ سخت در
+    # outbox.gate_sync_channels) و فقط اگر پیام ورودی هم سابقه بگیرد.
+    _sync_channels = outbox.gate_sync_channels(settings.crm.sync_channels)
+    _sync_inbound = bool(settings.crm.sync_inbound_enabled)
 
     @router.post("/{platform}/{secret}", summary="دریافت Update پیام‌رسان (بله/تلگرام)")
     async def receive(platform: str, secret: str, request: Request) -> dict[str, Any]:
@@ -132,7 +138,42 @@ def build_webhook_router(pool: Any, settings: Settings) -> APIRouter:
             return {"ok": True, "ignored": "no_message"}
 
         text = (text or "").strip()
+
+        # ⭐ کلید Update (پایهٔ dedup و idempotency سابقهٔ ورودی) — قبل از شاخهٔ
+        # /start محاسبه می‌شود تا پیام‌های عادی مشتری هم کلید پایدار داشته باشند.
+        update_key = _extract_update_id(update, chat_id)
+        if update_key is None:
+            update_key = _fallback_update_key(tenant_id, platform, chat_id, text, update)
+
         if not text.startswith("/start"):
+            # ⭐ سابقهٔ ورودی (بله → پروندهٔ مشتری پیام‌گستر): پیام واقعی مشتری
+            # (سؤال/پاسخ) که تا امروز اینجا فقط «ignored» می‌شد و هیچ ردی از آن
+            # در CRM نمی‌ماند. فقط بله؛ فقط مخاطبِ بسته‌شدهٔ VERIFIED+GRANTED با
+            # crm_identity_id (گارد در enqueue_inbound_activity)؛ تکرارِ تحویل
+            # با کلید idempotency دفع می‌شود؛ هر خطا فقط لاگ می‌شود — پاسخ 200
+            # و بقیهٔ پردازش هرگز به‌خاطر سابقه نمی‌شکند.
+            if _sync_inbound and channel.value in _sync_channels and update_key:
+                try:
+                    recorded = await outbox.enqueue_inbound_activity(
+                        pool,
+                        tenant_id=tenant_id,
+                        platform=channel.value,
+                        handle=chat_id,
+                        update_key=update_key,
+                        text=text,
+                        chat_id=chat_id,
+                        occurred_at=_message_occurred_at(update),
+                    )
+                    if recorded:
+                        logger.info(
+                            "webhook: سابقهٔ پیام ورودی بله → صف CRM "
+                            "(tenant=%s chat=%s)", tenant_id[:8], chat_id,
+                        )
+                except Exception:
+                    logger.exception(
+                        "webhook: ثبت سابقهٔ پیام ورودی ناموفق (tenant=%s) — "
+                        "پردازش وب‌هوک ادامه می‌یابد", tenant_id[:8],
+                    )
             return {"ok": True, "ignored": "not_start"}
 
         # ⭐ dedup تحویل تکراری وب‌هوک: تلگرام/بله در صورت تأخیر پاسخ 200، همان
@@ -151,9 +192,7 @@ def build_webhook_router(pool: Any, settings: Settings) -> APIRouter:
         #   ۲) وقتی update_key None بود (ساختار نادر Update)، dedup کاملاً
         #      خاموش می‌شد. اکنون کلید fallback از (tenant, platform, chat_id,
         #      text_hash, date) ساخته می‌شود تا dedup هرگز کاملاً خاموش نگردد.
-        update_key = _extract_update_id(update, chat_id)
-        if update_key is None:
-            update_key = _fallback_update_key(tenant_id, platform, chat_id, text, update)
+        #      (کلید بالا، قبل از شاخهٔ /start، محاسبه شده است.)
         if update_key is not None:
             try:
                 is_new = await outbox.seen_inbound_update(
@@ -185,6 +224,29 @@ def build_webhook_router(pool: Any, settings: Settings) -> APIRouter:
                 tenant_id[:8], chat_id, ref_code or "-", exc_info=True,
             )
             bound = False
+        # ⭐ سابقهٔ استارت (بله → پروندهٔ مشتری): خودِ /start هم یک سابقهٔ ورودی
+        # است — «مشتری ربات بله را استارت کرد»، اولین نقطهٔ تماس در پرونده.
+        # binding قبل از این اجرا شده تا مخاطب/identity در دسترس باشد؛ اگر
+        # binding ناموفق بود، enqueue خودش مخاطبِ بسته‌نشده را ثبت نمی‌کند.
+        if _sync_inbound and channel.value in _sync_channels and update_key:
+            try:
+                await outbox.enqueue_inbound_activity(
+                    pool,
+                    tenant_id=tenant_id,
+                    platform=channel.value,
+                    handle=chat_id,
+                    update_key=update_key,
+                    text=text,
+                    chat_id=chat_id,
+                    occurred_at=_message_occurred_at(update),
+                    ref_code=ref_code,
+                    is_start=True,
+                )
+            except Exception:
+                logger.exception(
+                    "webhook: ثبت سابقهٔ استارت ناموفق (tenant=%s) — ادامه",
+                    tenant_id[:8],
+                )
         # ⭐ welcome در پس‌زمینه: 200 فوری برمی‌گردد تا پلتفرم Update را دوباره
         # تحویل ندهد (اولین علت triple-send). best-effort — خطا یا از‌دست‌رفتن در
         # shutdown فقط پیام خوش‌آمد را می‌گیرد (کاربر می‌تواند دوباره /start بزند).
@@ -279,6 +341,19 @@ def _extract_update_id(update: dict[str, Any], chat_id: str | None) -> str | Non
         if msg_id is not None:
             return f"m:{chat_id}:{msg_id}:{date}"
     return None
+
+
+def _message_occurred_at(update: dict[str, Any]) -> str:
+    """زمان واقعی پیام مشتری از Update (epoch) → ISO UTC.
+
+    برای سابقهٔ CRM از زمانِ «پیام» استفاده می‌شود نه زمانِ رسیدن وب‌هوک —
+    تا سابقه در پرونده با ترتیب واقعی مکالمه بنشیند. نبودِ date = اکنون.
+    """
+    message = update.get("message") or update.get("edited_message") or {}
+    date = message.get("date") if isinstance(message, dict) else None
+    if isinstance(date, (int, float)) and date > 0:
+        return datetime.fromtimestamp(float(date), tz=UTC).isoformat()
+    return datetime.now(tz=UTC).isoformat()
 
 
 def _extract_ref_code(text: str) -> str | None:
