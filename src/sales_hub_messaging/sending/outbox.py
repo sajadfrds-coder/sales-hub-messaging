@@ -428,8 +428,9 @@ async def create_send_request(
     و هیچ ردیف جدیدی ساخته نمی‌شود (FR-028 / AT-09).
 
     tenant_id: همهٔ ردیف‌ها (targets/items/CRM sync) به این مستأجر گره
-    می‌خورند؛ برای جلوگیری از برخورد بین مستأجران، idempotency_key باید در
-    دامنهٔ هر مستأجر یکتا باشد (کلید را با شناسهٔ مستأگر پیشوند کنید).
+    می‌خورند؛ برای جلوگیری از برخورد بین مستأجران، idempotency_key در دامنهٔ
+    هر مستأجر یکتاست — حالا در DB هم (UNIQUE (tenant_id, idempotency_key)،
+    migration 012) و در همین تابع (SELECT تکراری با فیلتر tenant) مکانیکی است.
     """
     async with pool.acquire() as conn, conn.transaction():
         inserted = await conn.fetchrow(
@@ -438,7 +439,7 @@ async def create_send_request(
                     (idempotency_key, crm_identity_id, crm_opportunity_id,
                      message_text, created_by, status, tenant_id)
                 VALUES ($1, $2, $3, $4, $5, $6, $7)
-                ON CONFLICT (idempotency_key) DO NOTHING
+                ON CONFLICT (tenant_id, idempotency_key) DO NOTHING
                 RETURNING id
                 """,
             idempotency_key,
@@ -451,8 +452,9 @@ async def create_send_request(
         )
         if inserted is None:  # تکراری → درخواست موجود را برگردان
             existing = await conn.fetchrow(
-                "SELECT id FROM send_requests WHERE idempotency_key=$1",
+                "SELECT id FROM send_requests WHERE idempotency_key=$1 AND tenant_id=$2",
                 idempotency_key,
+                tenant_id,
             )
             return existing["id"], False
 

@@ -4,6 +4,41 @@
 قالب بر پایهٔ [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) و
 نسخه‌بندی [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] — 2026-12-17
+
+دور ۱۴: شکار باگ با شکارچی AST (پاسخ به «خودت باید پیدا کنی») — ۳۰ یافتهٔ خام
+در ۱۵+ الگوی باگ روی کل src/ + scripts/؛ triage کامل در
+**[`docs/BUG_LEDGER.md`](docs/BUG_LEDGER.md)**.
+
+### Fixed
+
+- **LOST-TASK (۲ نقطه، `api/webhooks.py`)**: پاسخ‌های help/auto-reply بات با
+  `create_task` عبارت‌مستقل اجرا می‌شدند — CPython اجازهٔ GC تسکِ درحال‌اجرا را
+  می‌دهد و استثنای آن هم برای همیشه بلعیده می‌شد (بدون هیچ لاگ). حالا
+  `_spawn_bot_task` + registry + `add_done_callback` لاگ‌گر.
+- **نشت استثنا در 422 (۳ نقطهٔ `api/app.py`)**: `f"بدنهٔ درخواست نامعتبر:
+  {exc}"` جزئیات enum/استثنا را به کلاینت می‌داد → پیام نقشه‌شدهٔ فارسی
+  («کلید platform …») + جزئیات کامل فقط در لاگ با request_id.
+- **idempotency بین‌مستأجری نهان (`sending/outbox.py` + migration 012)**:
+  constraint سراسری UNIQUE + SELECT تکراری بدون فیلتر tenant — قرارداد
+  «پیشوند tenant» فقط عرفِ caller بود؛ حالا مکانیکی:
+  `UNIQUE (tenant_id, idempotency_key)` + `ON CONFLICT (tenant_id, …)` +
+  SELECT تکراری با `AND tenant_id=$2`.
+
+### Added
+
+- **گیت دائمی شکارچی باگ**: `scripts/bug_hunter.py --gate` (۱۵+ الگو؛ هر
+  یافتهٔ تازه = شکست CI؛ پذیرفته‌ها با مدرک در BUG_LEDGER.md) + مرحلهٔ CI.
+- `docs/BUG_LEDGER.md` — triage کامل: Fixed / Accepted-with-evidence /
+  مثبت‌کاذب‌های بررسی‌شده (timeout خروجی بله/سفیر/پیام‌گستر ✓،
+  compare_digest همه‌جا ✓، guards وب‌هوک ✓).
+- ۵ تست جدید دور-۱۴ (مجموع: ۹۱ پاس).
+
+### Verified-sound (ممیزی دستی، بدون تغییر)
+
+timeoutهای خروجی، مقایسهٔ secret با compare_digest، گارد body-size وب‌هوک،
+ON CONFLICTهای مرکب دیگر outbox. نسخه: 1.2.0 → 1.3.0.
+
 ## [1.2.0] — 2026-12-17
 
 دور ۱۳: قرارداد خطای یکپارچه — پاسخ به ممیزی UX («UI/UX ضعیف است»؛ یافته‌های

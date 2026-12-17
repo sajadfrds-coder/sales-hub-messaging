@@ -59,6 +59,9 @@ jobs:
       - name: API UX audit (error contract gate)
         run: python -I scripts/api_ux_audit.py
 
+      - name: AST bug hunter gate
+        run: python -I scripts/bug_hunter.py --gate
+
       - name: Custom smoke runner
         run: python scripts/smoke_test.py
 

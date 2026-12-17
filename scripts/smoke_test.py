@@ -96,6 +96,7 @@ def test_safir_request_id_idempotency_invariant() -> None:
     retryها) تا سفیر تکرار را dedup کند. تغییر آن به UUID تصادفی = چندبرابر
     صورتحساب (دقیقاً باگ نسخهٔ قدیمی)."""
     import inspect
+
     from sales_hub_messaging.adapters import bale_safir
 
     src = inspect.getsource(bale_safir.BaleSafirAdapter._send_message)
@@ -138,6 +139,7 @@ def test_worker_recipient_dedup_wiring() -> None:
     """⭐ سیم‌کشیِ کوارد در _process_item: چکِ dedup قبل از _pace (_skip زودهنگام)،
     و مهرِ _last_sent_ok فقط در شاخهٔ ACCEPTED (موفق)."""
     import inspect
+
     from sales_hub_messaging.sending import worker as w
 
     src = inspect.getsource(w.SendWorker._process_item)
@@ -344,9 +346,9 @@ def test_bale_only_sync_gate() -> None:
         gate_sync_channels,
     )
 
-    assert DEFAULT_SYNC_CHANNELS == frozenset({"bale", "bale_safir", "smsir"})
-    assert SYNC_ALLOWED_CHANNELS == frozenset({"bale", "bale_safir", "smsir"})
-    assert RECONCILED_SYNC_CHANNELS == frozenset({"smsir"})
+    assert frozenset({"bale", "bale_safir", "smsir"}) == DEFAULT_SYNC_CHANNELS
+    assert frozenset({"bale", "bale_safir", "smsir"}) == SYNC_ALLOWED_CHANNELS
+    assert frozenset({"smsir"}) == RECONCILED_SYNC_CHANNELS
     assert gate_sync_channels("bale") == frozenset({"bale"})
     assert gate_sync_channels("bale_safir") == frozenset({"bale_safir"})
     assert gate_sync_channels("bale,bale_safir") == frozenset({"bale", "bale_safir"})
@@ -430,6 +432,7 @@ def test_render_inbound_note() -> None:
 def test_outbox_crm_sync_wiring() -> None:
     """⭐ سیم‌کشی درج سابقه در outbox: پایانِ مقصدِ بله → صف CRM (idempotent)."""
     import inspect
+
     from sales_hub_messaging.sending import outbox
 
     src = inspect.getsource(outbox._maybe_create_crm_sync)
@@ -454,6 +457,7 @@ def test_outbox_crm_sync_wiring() -> None:
 def test_webhook_inbound_history_wiring() -> None:
     """⭐ وب‌هوک: پیام ورودی مشتری (غیر-/start) و خودِ /start → سابقهٔ CRM."""
     import inspect
+
     from sales_hub_messaging.api import webhooks
 
     src = inspect.getsource(webhooks)
@@ -469,6 +473,7 @@ def test_webhook_inbound_history_wiring() -> None:
 def test_backfill_history_wiring() -> None:
     """⭐ انتقال سوابق: backfill خروجی/استارت — idempotent و Bale-gated."""
     import inspect
+
     from sales_hub_messaging.crm_sync import backfill
 
     out_src = inspect.getsource(backfill.enqueue_outbound_history)
@@ -490,6 +495,7 @@ def test_backfill_history_wiring() -> None:
 def test_crm_sync_ux_endpoints() -> None:
     """⭐ UX سینک: نمای صف + دکمهٔ انتقال سوابق در API."""
     import inspect
+
     from sales_hub_messaging.api import app as app_mod
 
     src = inspect.getsource(app_mod)
@@ -503,6 +509,7 @@ def test_crm_sync_ux_endpoints() -> None:
 def test_worker_passes_sync_channels() -> None:
     """⭐ worker ارسال، کانال‌های سینکِ پیکربندی‌شده را به finalize می‌دهد."""
     import inspect
+
     from sales_hub_messaging.sending.worker import SendWorker
 
     init_src = inspect.getsource(SendWorker.__init__)
@@ -707,8 +714,9 @@ def test_contact_sync_incremental_filter() -> None:
     # _find_page_with_retry باید queries را بپذیرد
     assert "queries" in inspect.getsource(cs.ContactSyncService._find_page_with_retry)
     # find_persons هم queries را می‌پذیرد (قرارداد REST)
-    from sales_hub_messaging.crm.payamgostar_rest import PayamgostarRestClient
     import inspect as _i
+
+    from sales_hub_messaging.crm.payamgostar_rest import PayamgostarRestClient
 
     assert "queries" in _i.signature(PayamgostarRestClient.find_persons).parameters
 
@@ -902,6 +910,7 @@ def test_rubika_non_dict_guard() -> None:
 def test_webhook_rate_limiter() -> None:
     """⭐ token bucket: burst مجاز سپس رد، و پر شدن پس از زمان."""
     import asyncio as _aio
+
     from sales_hub_messaging.rate_limit import InProcessTokenBucket
 
     async def _run() -> None:
@@ -926,6 +935,7 @@ def test_webhook_rate_limiter() -> None:
 def test_rate_limiter_factory_inprocess() -> None:
     """⭐ build_rate_limiter با redis_url خالی → InProcessTokenBucket (همان نوع)."""
     import asyncio as _aio
+
     from sales_hub_messaging.config import ApiSettings
     from sales_hub_messaging.rate_limit import InProcessTokenBucket, build_rate_limiter
 
@@ -946,6 +956,7 @@ def test_renew_lease_sql_shape() -> None:
     """⭐ renew_lease فقط شکل SQL را تأیید می‌کند (بدون DB): تابع موجود است و
     worker_id را در WHERE می‌گذارد تا heartbeat مالکیت را محترم بشمارد."""
     import inspect
+
     from sales_hub_messaging.sending import outbox
 
     src = inspect.getsource(outbox.renew_lease)
@@ -987,6 +998,7 @@ def test_send_request_enqueue_batch_validation() -> None:
     """⭐ بهینه‌سازی N+1: اعتبارسنجی مخاطبینِ مقصد باید batch شود (ANY($1::uuid[]))
     نه یک fetchrow به‌ازای هر مقصد. همچنین get_request_view نباید SELECT * بزند."""
     import inspect
+
     from sales_hub_messaging.sending import outbox
 
     create_src = inspect.getsource(outbox.create_send_request)
@@ -1009,6 +1021,7 @@ def test_send_request_enqueue_batch_validation() -> None:
 def test_seen_inbound_update_sql_shape() -> None:
     """⭐ seen_inbound_update: INSERT ... ON CONFLICT اتمیک برای dedup تحویل تکراری."""
     import inspect
+
     from sales_hub_messaging.sending import outbox
 
     src = inspect.getsource(outbox.seen_inbound_update)
@@ -1025,7 +1038,7 @@ def test_webhook_dedup_fail_closed() -> None:
     ``is_new = True`` در except را تأیید می‌کند (در کد، نه در کامنت).
     """
     import inspect
-    import re as _re
+
     from sales_hub_messaging.api import webhooks
 
     full_src = inspect.getsource(webhooks)
@@ -1135,6 +1148,7 @@ def test_safir_warns_no_idem_key() -> None:
     بررسی می‌کند که warning لاگ شده و request_id همچنان set می‌شود.
     """
     import logging
+
     from sales_hub_messaging.adapters.bale_safir import BaleSafirAdapter
     from sales_hub_messaging.config import BaleSafirSettings
 
@@ -1218,6 +1232,7 @@ def test_http_base_idempotent_flag() -> None:
     """⭐ رفع double-billing: آداپتورهای بدون idempotency server-side باید
     _idempotent=False داشته باشند تا 5xx → UnknownSendError (نه Transient → retry)."""
     import inspect
+
     from sales_hub_messaging.adapters.bale import BaleAdapter
     from sales_hub_messaging.adapters.bale_safir import BaleSafirAdapter
     from sales_hub_messaging.adapters.eitaa import EitaaAdapter
@@ -1243,6 +1258,7 @@ def test_rate_limit_redis_wallclock_and_sha_reset() -> None:
     """⭐ رفع باگ: RedisTokenBucket باید time.time() (wall-clock) استفاده کند
     (نه monotonic per-process) و روی خطا _sha=None را reset کند."""
     import inspect
+
     from sales_hub_messaging.rate_limit import RedisTokenBucket
 
     src = inspect.getsource(RedisTokenBucket.allow)
@@ -1284,6 +1300,7 @@ def test_metrics_admin_only() -> None:
     """⭐ رفع باگ: /metrics متریک‌های سراسری را exposes می‌کند و نباید با کلید
     tenant قابل scrape باشد → فقط ادمین مجاز."""
     import inspect
+
     from sales_hub_messaging.api import app as app_mod
 
     src = inspect.getsource(app_mod)
@@ -1332,6 +1349,7 @@ def test_crm_sync_worker_real_drain() -> None:
     dedup_marker = idempotency_key (retry بعد از timeout یادداشت تکراری نمی‌سازد)؛
     خطای transient → backoff، قطعی → NEEDS_REVIEW."""
     import inspect
+
     from sales_hub_messaging.crm_sync.worker import CrmSyncWorker
 
     src = inspect.getsource(CrmSyncWorker.run_forever)
@@ -1354,6 +1372,7 @@ def test_crm_sync_worker_real_drain() -> None:
 def test_httpx_pool_tuned() -> None:
     """⭐ پرفورمنس: BaseHttpAdapter باید limits + http2 داشته باشد (نه pool پیش‌فرض)."""
     import inspect
+
     from sales_hub_messaging.adapters.http_base import BaseHttpAdapter
 
     src = inspect.getsource(BaseHttpAdapter.__init__)
@@ -1365,6 +1384,7 @@ def test_httpx_pool_tuned() -> None:
 def test_bulk_upsert_contacts() -> None:
     """⭐ پرفورمنس: store.upsert_crm_contacts_bulk باید با unnest یک دستور باشد."""
     import inspect
+
     from sales_hub_messaging.tenancy import store
 
     assert hasattr(store, "upsert_crm_contacts_bulk"), "bulk upsert function missing"
@@ -1397,7 +1417,7 @@ def test_crm_note_envelope_rejected() -> None:
             request=httpx.Request("POST", "https://crm.example.ir/x"),
         )
 
-    client._request = _fake_request  # noqa: SLF001 — تست مستقیم
+    client._request = _fake_request
     try:
         import asyncio
 
@@ -1419,7 +1439,7 @@ def test_crm_note_envelope_rejected() -> None:
             request=httpx.Request("POST", "https://crm.example.ir/x"),
         )
 
-    client._request = _fake_ok  # noqa: SLF001
+    client._request = _fake_ok
     note_id = asyncio.run(
         client.create_note(
             identity_id="ID-1", subject="s", content="c", crm_object_type_code=""
@@ -1434,10 +1454,9 @@ def test_dedup_probe_only_on_retry() -> None:
     import asyncio
     import inspect
 
-    from sales_hub_messaging.crm_sync import worker as crm_worker_mod
-
     from sales_hub_messaging.config import CrmSettings
     from sales_hub_messaging.crm.payamgostar import PayamgostarCrmGateway
+    from sales_hub_messaging.crm_sync import worker as crm_worker_mod
 
     settings = CrmSettings(
         base_url="https://crm.example.ir", username="u", password="p",
@@ -1456,7 +1475,7 @@ def test_dedup_probe_only_on_retry() -> None:
             calls["create"] += 1
             return "NOTE-1"
 
-    gw._rest = _FakeRest()  # noqa: SLF001 — تست مستقیم
+    gw._rest = _FakeRest()
     asyncio.run(
         gw.save_business_note(
             identity_id="ID-1", subject="s", content="c",
@@ -1521,11 +1540,9 @@ def test_sms_budget_gate_wiring() -> None:
     _on_transient) تا attempt نسوزد و آیتم تا ریست سهمیه زنده بماند."""
     import inspect
 
-    from sales_hub_messaging.sending import (
-        campaign as campaign_mod,
-        outbox as outbox_mod,
-        worker as send_worker_mod,
-    )
+    from sales_hub_messaging.sending import campaign as campaign_mod
+    from sales_hub_messaging.sending import outbox as outbox_mod
+    from sales_hub_messaging.sending import worker as send_worker_mod
 
     src = inspect.getsource(send_worker_mod.SendWorker._process_item)
     assert "sms_budget_exhausted" in src
@@ -1629,7 +1646,6 @@ def test_migrate_command_wiring() -> None:
     assert "conn.transaction()" in src, "هر مایگریشن در یک تراکنش"
     main_src = inspect.getsource(main_mod)
     assert "_cmd_migrate" in main_src and '"migrate"' in main_src
-    import tomllib
 
     pyproject = tomllib.loads(_pl.Path("pyproject.toml").read_text(encoding="utf-8"))
     assert re.fullmatch(r"\d+\.\d+\.\d+",
@@ -1767,7 +1783,7 @@ def test_release_pipeline() -> None:
     import tomllib as _tl
 
     pyproject = _tl.loads(_pl.Path("pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "1.2.0"
+    assert pyproject["project"]["version"] == "1.3.0"
     envx = _pl.Path(".env.example").read_text(encoding="utf-8")
     assert "SHM_LOG_JSON" in envx and "SHM_LOG_LEVEL" in envx
     assert "## [1.1.0]" in _pl.Path("CHANGELOG.md").read_text(encoding="utf-8")
@@ -1776,7 +1792,6 @@ def test_release_pipeline() -> None:
 
 def test_error_contract_unified() -> None:
     """⭐ دور ۱۳: قرارداد خطای یکپارچه — کد پایدار + پیام فارسی + request_id."""
-    import json as _json
     import os as _os
 
     _os.environ.setdefault("SHM_API__ALLOW_NO_AUTH", "true")
@@ -1802,7 +1817,6 @@ def test_error_contract_unified() -> None:
         return _FakePool()
 
     _shm_db.create_pool = _fake_pool  # type: ignore[attr-defined]
-    from sales_hub_messaging.api import app as _app_mod
     _app = build_app(Settings())
     with TestClient(_app, raise_server_exceptions=False) as _c:
         # 404: کد پایدار + پیام فارسی (نه "Not Found") + request_id
@@ -1823,8 +1837,9 @@ def test_error_contract_unified() -> None:
         assert b["error"]["fields"][0]["field"] == "Idempotency-Key"
         assert "input" not in b["error"]["fields"][0]
         # 401: پیام فارسیِ site-specific حفظ + قرارداد جدید
-        from sales_hub_messaging.config import Settings as _S
         import os as _o
+
+        from sales_hub_messaging.config import Settings as _S
         _o.environ["SHM_API__INTERNAL_TOKEN"] = "tok123"
         _o.environ["SHM_API__ALLOW_NO_AUTH"] = "true"
         _app2 = build_app(_S())
@@ -1865,12 +1880,104 @@ def test_ux_audit_gate_in_repo_and_ci() -> None:
 
 def test_version_1_2_0() -> None:
     """⭐ دور ۱۳: نسخهٔ پکیج با الگوی semver (بدون pin شکنندهٔ دور-۱۱)."""
-    import tomllib as _tl
     import pathlib as _pl
+    import tomllib as _tl
 
     pyproject = _tl.loads(_pl.Path("pyproject.toml").read_text(encoding="utf-8"))
     v = pyproject["project"]["version"]
-    assert re.fullmatch(r"\d+\.\d+\.\d+", v) and v == "1.2.0"
+    assert re.fullmatch(r"\d+\.\d+\.\d+", v) and v == "1.3.0"
+
+
+
+def test_tenant_scoped_idempotency() -> None:
+    """⭐ دور ۱۴: idempotency مکانیکی در دامنهٔ مستأجر (DB + تابع)."""
+    import pathlib as _pl
+
+    mig = _pl.Path("migrations/012_send_requests_tenant_scoped_idempotency.sql")
+    src = mig.read_text(encoding="utf-8")
+    assert "UNIQUE (tenant_id, idempotency_key)" in src
+    assert "DROP CONSTRAINT IF EXISTS send_requests_idempotency_key_key" in src
+    ob = _pl.Path("src/sales_hub_messaging/sending/outbox.py").read_text(encoding="utf-8")
+    # INSERT درخواست‌ها با conflict مرکب (نه سراسری)
+    assert "ON CONFLICT (tenant_id, idempotency_key) DO NOTHING" in ob
+    # SELECT تکراری با فیلتر tenant (مسیر بازیابیِ تکراری)
+    assert 'WHERE idempotency_key=$1 AND tenant_id=$2' in ob
+
+
+def test_background_bot_tasks_supervised() -> None:
+    """⭐ دور ۱۴: تسک‌های پس‌زمینهٔ بات supervised (مرجع + لاگ استثنا)."""
+    import pathlib as _pl
+
+    w = _pl.Path("src/sales_hub_messaging/api/webhooks.py").read_text(encoding="utf-8")
+    assert "_background_tasks" in w and "add_done_callback" in w
+    assert "task.exception()" in w  # لاگ استثنای بلعیده‌شده
+    assert "_spawn_bot_task(" in w
+    # create_task خام عبارت‌مستقل دیگر در فایل نیست (فقط داخل helper مجاز)
+    raw = re.findall(r"asyncio\.get_running_loop\(\)\.create_task\(", w)
+    assert len(raw) == 1, f"create_task خام: {len(raw)} (فقط helper)"
+
+
+def test_422_platform_no_exception_leak() -> None:
+    """⭐ دور ۱۴: 422 فاقد نشت متن استثنا + پیام نقشه‌شده (زنده)."""
+    import os as _os
+
+    _os.environ.setdefault("SHM_API__ALLOW_NO_AUTH", "true")
+    from fastapi.testclient import TestClient
+
+    import sales_hub_messaging.db as _shm_db
+    from sales_hub_messaging.api.app import build_app
+    from sales_hub_messaging.config import Settings
+
+    class _FakePool:
+        async def execute(self, *a, **kw): return "OK"
+
+        async def fetchval(self, *a, **kw): return 0
+
+        async def fetchrow(self, *a, **kw): return None
+
+        async def fetch(self, *a, **kw): return []
+
+        async def close(self): pass
+
+    async def _fp(_s):
+        return _FakePool()
+
+    _shm_db.create_pool = _fp  # type: ignore[attr-defined]
+    import pathlib as _pl2
+    app_src = _pl2.Path("src/sales_hub_messaging/api/app.py").read_text(encoding="utf-8")
+    assert 'f"بدنهٔ درخواست نامعتبر: {exc}"' not in app_src  # الگوی نشت حذف شد
+    with TestClient(build_app(Settings()), raise_server_exceptions=False) as c:
+        r = c.post(
+            "/api/v1/send-requests",
+            headers={"Idempotency-Key": "t1"},
+            json={"targets": [{}]},  # target بدون platform → KeyError مپ‌شده
+        )
+        b = r.json()
+        assert r.status_code == 422 and b["ok"] is False
+        assert b["error"]["message"] == "کلید platform در بدنهٔ درخواست الزامی است"
+        assert "KeyError" not in b["error"]["message"]  # نشتی نیست
+
+
+def test_bug_hunter_gate_clean() -> None:
+    """⭐ دور ۱۴: شکارچی باگ به‌عنوان گیت — صفر باگِ خارج از فهرست پذیرفته."""
+    import subprocess as _sp
+    import sys as _sys
+
+    r = _sp.run([_sys.executable, "-I", "scripts/bug_hunter.py", "--gate"],
+                capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, f"gate failed:\n{r.stdout[-800:]}"
+    assert "GATE باقی‌مانده: 0" in r.stdout
+
+
+def test_bug_ledger_and_version_1_3_0() -> None:
+    """⭐ دور ۱۴: دفتر باگ مستند + نسخهٔ 1.3.0."""
+    import pathlib as _pl3
+    import tomllib as _tl
+    led = _pl3.Path("docs/BUG_LEDGER.md").read_text(encoding="utf-8")
+    for marker in ("## Fixed", "Accepted-with-evidence", "گیت دائمی"):
+        assert marker in led
+    pyproject = _tl.loads(_pl3.Path("pyproject.toml").read_text(encoding="utf-8"))
+    assert pyproject["project"]["version"] == "1.3.0"
 
 
 if __name__ == "__main__":
@@ -1971,4 +2078,10 @@ if __name__ == "__main__":
     test("Retry-After on 429/503", test_retry_after_and_503_headers)
     test("UX audit gate in repo + CI", test_ux_audit_gate_in_repo_and_ci)
     test("version 1.2.0 (semver)", test_version_1_2_0)
+    # ---- round-14: AST bug-hunter fixes ----
+    test("tenant-scoped idempotency (DB+fn)", test_tenant_scoped_idempotency)
+    test("background bot tasks supervised", test_background_bot_tasks_supervised)
+    test("422 platform no exception leak", test_422_platform_no_exception_leak)
+    test("bug hunter gate clean", test_bug_hunter_gate_clean)
+    test("bug ledger + version 1.3.0", test_bug_ledger_and_version_1_3_0)
     print("\n=== ALL TESTS PASSED ===")

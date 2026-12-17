@@ -382,7 +382,15 @@ def build_app(settings: Settings | None = None) -> FastAPI:
         try:
             platform = Channel(body["platform"])
         except (KeyError, ValueError, TypeError) as exc:
-            raise HTTPException(422, f"بدنهٔ درخواست نامعتبر: {exc}") from exc
+            # ⭐ دور ۱۴: متن خام استثنا (جزئیات enum/باایت) به کلاینت نشت نمی‌کند؛
+            # پیام نقشه‌شدهٔ فارسی + جزئیات کامل در لاگ با request_id.
+            _msg = (
+            "کلید platform در بدنهٔ درخواست الزامی است"
+            if isinstance(exc, KeyError)
+            else "platform نامعتبر است یا نوع بدنه نادرست است"
+            )
+            logger.warning("bad body (platform parse): %r", exc)
+            raise HTTPException(422, _msg) from exc
         crm_identity_id = str(body.get("crm_identity_id") or "")
         handle = str(body.get("handle") or "").strip()
         if not handle:
@@ -460,7 +468,15 @@ def build_app(settings: Settings | None = None) -> FastAPI:
         except HTTPException:
             raise
         except (KeyError, ValueError, TypeError) as exc:
-            raise HTTPException(422, f"بدنهٔ درخواست نامعتبر: {exc}") from exc
+            # ⭐ دور ۱۴: متن خام استثنا (جزئیات enum/باایت) به کلاینت نشت نمی‌کند؛
+            # پیام نقشه‌شدهٔ فارسی + جزئیات کامل در لاگ با request_id.
+            _msg = (
+            "کلید platform در بدنهٔ درخواست الزامی است"
+            if isinstance(exc, KeyError)
+            else "platform نامعتبر است یا نوع بدنه نادرست است"
+            )
+            logger.warning("bad body (platform parse): %r", exc)
+            raise HTTPException(422, _msg) from exc
 
         if not files and not (body.get("message_text") or "").strip():
             raise HTTPException(422, "حداقل یک فایل یا متن پیام الزامی است")
@@ -627,7 +643,15 @@ def build_app(settings: Settings | None = None) -> FastAPI:
             days = int(body.get("days", 30))
             include_starts = bool(body.get("include_starts", True))
         except (TypeError, ValueError) as exc:
-            raise HTTPException(422, f"بدنهٔ درخواست نامعتبر: {exc}") from exc
+            # ⭐ دور ۱۴: متن خام استثنا (جزئیات enum/باایت) به کلاینت نشت نمی‌کند؛
+            # پیام نقشه‌شدهٔ فارسی + جزئیات کامل در لاگ با request_id.
+            _msg = (
+            "کلید platform در بدنهٔ درخواست الزامی است"
+            if isinstance(exc, KeyError)
+            else "platform نامعتبر است یا نوع بدنه نادرست است"
+            )
+            logger.warning("bad body (platform parse): %r", exc)
+            raise HTTPException(422, _msg) from exc
         if not settings.crm.write_back_enabled:
             raise HTTPException(
                 409,

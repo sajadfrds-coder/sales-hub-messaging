@@ -40,6 +40,24 @@ from sales_hub_messaging.tenancy.store import SYSTEM_TENANT_ID
 
 logger = logging.getLogger(__name__)
 
+# ⭐ دور ۱۴ (LOST-TASK): مرجعِ تسک‌های پس‌زمینه نگه داشته می‌شود — بدون این،
+# CPython ممکن است تسکِ درحال‌اجرا را GC کند و استثنای آن هم برای همیشه
+# بلعیده می‌شد (create_task عبارتِ مستقل = هیچ log، هیچ trace).
+_background_tasks: set[asyncio.Task[None]] = set()
+
+
+def _bg_done(task: asyncio.Task[None]) -> None:
+    _background_tasks.discard(task)
+    if not task.cancelled() and task.exception() is not None:
+        logger.error("تسک پس‌زمینهٔ بات شکست خورد: %r", task.exception())
+
+
+def _spawn_bot_task(coro: Any, name: str) -> None:
+    """تسک پس‌زمینه با مرجع زنده + لاگ استثنا (جایگزین create_task خام)."""
+    task = asyncio.get_running_loop().create_task(coro, name=name)
+    _background_tasks.add(task)
+    task.add_done_callback(_bg_done)
+
 #: ⭐ رفع باگ RUF006/GC: ``asyncio.create_task`` بدون نگه‌داشتنِ reference قوی
 #: می‌تواند توسط GC در میانهٔ اجرا collect و سایلنت cancel شود → پیام خوش‌آمد
 #: گم می‌شود (بدتر از triple-send). تسک‌ها را اینجا نگه می‌داریم تا با
@@ -219,22 +237,23 @@ def build_webhook_router(pool: Any, settings: Settings) -> APIRouter:
                             "لغو در reaper هم sweep می‌شود", tenant_id[:8],
                         )
                 elif lowered in _HELP_COMMANDS and settings.api.bot_help_enabled:
-                    asyncio.get_running_loop().create_task(
+                    _spawn_bot_task(
                         _reply_bot_text(
                             pool, settings, tenant_id, channel, chat_id,
                             _HELP_TEXT,
                             f"botcmd:help:{tenant_id}:{update_key}",
-                        )
+                        ),
+                        name=f"botcmd:help:{tenant_id[:8]}:{update_key}",
                     )
                     return {"ok": True, "action": "help_sent"}
                 elif settings.api.bot_auto_reply_text:
-                    asyncio.get_running_loop().create_task(
+                    _spawn_bot_task(
                         _reply_bot_text(
                             pool, settings, tenant_id, channel, chat_id,
                             settings.api.bot_auto_reply_text,
                             f"botcmd:auto:{tenant_id}:{update_key}",
                         )
-                    )
+                    , name=f"botcmd:auto:{tenant_id[:8]}:{update_key}")
             return {"ok": True, "ignored": "not_start"}
 
         # ⭐ dedup تحویل تکراری وب‌هوک: تلگرام/بله در صورت تأخیر پاسخ 200، همان
