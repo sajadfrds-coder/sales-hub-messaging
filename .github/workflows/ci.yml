@@ -56,6 +56,9 @@ jobs:
       - name: Functional tests
         run: python scripts/debug_contact_sync_test.py
 
+      - name: API UX audit (error contract gate)
+        run: python -I scripts/api_ux_audit.py
+
       - name: Custom smoke runner
         run: python scripts/smoke_test.py
 

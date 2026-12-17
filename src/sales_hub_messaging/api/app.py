@@ -20,6 +20,9 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Response, status
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from sales_hub_messaging import metrics as _metrics
 from sales_hub_messaging import security
@@ -33,6 +36,58 @@ from sales_hub_messaging.sending import campaign, outbox
 from sales_hub_messaging.tenancy.store import SYSTEM_TENANT_ID, TenantNotFound, authenticate_api_key
 
 logger = logging.getLogger(__name__)
+
+# ⭐ دور ۱۳: قرارداد خطای یکپارچه — کد پایدار ماشینی + پیام فارسی انسانی.
+# کلاینت روی ``error.code`` شاخه می‌زند (بدون پارس متن)؛ ``detail`` هم برای
+# سازگاری رو به عقب حفظ می‌شود؛ ``request_id`` برای پیگیری با پشتیبانی.
+_STATUS_CODES: dict[int, str] = {
+    400: "bad_request",
+    401: "unauthorized",
+    403: "forbidden",
+    404: "not_found",
+    405: "method_not_allowed",
+    409: "conflict",
+    413: "payload_too_large",
+    422: "validation_error",
+    429: "rate_limited",
+    500: "internal_error",
+    503: "unavailable",
+}
+_DEFAULT_MESSAGES: dict[int, str] = {
+    404: "مسیر درخواستی یافت نشد",
+    405: "متد HTTP برای این مسیر مجاز نیست",
+    422: "اعتبارسنجی ورودی ناموفق — فیلدهای خطا در error.fields",
+    500: "خطای داخلی سرور — درخواست با request_id به پشتیبانی گزارش شود",
+    503: "سرویس موقتاً آماده نیست — کمی بعد دوباره تلاش کنید",
+}
+# متن‌های پیش‌فرض انگلیسی Starlette — باید به پیام فارسی استاندارد برسند نه pass-through
+_ENGLISH_DEFAULT_DETAILS = {"Not Found", "Method Not Allowed", "Internal Server Error"}
+
+
+def _error_body(
+    status_code: int, detail: object, request_id: str, fields: list[dict] | None = None
+) -> dict[str, object]:
+    error: dict[str, object] = {
+        "code": _STATUS_CODES.get(status_code, "error"),
+        "message": (
+            detail
+            if isinstance(detail, str) and detail
+            else _DEFAULT_MESSAGES.get(status_code, "خطای پردازش درخواست")
+        ),
+    }
+    if fields:
+        error["fields"] = fields
+    body: dict[str, object] = {
+        "ok": False,
+        "error": error,
+        # سازگاری رو به عقب: کلاینت‌های قدیمی ``detail`` می‌خوانند.
+        "detail": (
+            detail if isinstance(detail, (str, list))
+            else _DEFAULT_MESSAGES.get(status_code, "خطا")
+        ),
+        "request_id": request_id,
+    }
+    return body
 
 
 def _package_version() -> str:
@@ -136,6 +191,7 @@ def build_app(settings: Settings | None = None) -> FastAPI:
                     status.HTTP_503_SERVICE_UNAVAILABLE,
                     "SHM_API__INTERNAL_TOKEN تنظیم نشده است؛ API غیرفعال است. "
                     "برای محیط توسعه SHM_API__ALLOW_NO_AUTH=true تنظیم کنید.",
+                    headers={"Retry-After": "30"},
                 )
             return
         if not _token_matches(x_internal_token, settings.api.internal_token):
@@ -162,6 +218,7 @@ def build_app(settings: Settings | None = None) -> FastAPI:
                 raise HTTPException(
                     status.HTTP_503_SERVICE_UNAVAILABLE,
                     "SHM_API__INTERNAL_TOKEN تنظیم نشده است؛ API غیرفعال است.",
+                    headers={"Retry-After": "30"},
                 )
             return Requester(admin=True, tenant_id=SYSTEM_TENANT_ID)
         if not _token_matches(x_internal_token, settings.api.internal_token):
@@ -179,6 +236,58 @@ def build_app(settings: Settings | None = None) -> FastAPI:
     app.state.settings = settings
     # ⭐ دور ۱۲: correlation ID + متریک تأخیر — خارج‌ترین لایه (روی همهٔ مسیرها).
     app.add_middleware(RequestContextMiddleware)
+
+    # ⭐ دور ۱۳: هندلرهای خطای یکپارچه — 404/405 انگلیسی پیش‌فرض Starlette،
+    # شکل پیش‌فرض 422 فست‌اپی و نشت متن استثنا در 500 همه به یک قرارداد
+    # فارسی/کدپایدار می‌رسند. هدرهای استثنا (مثل Retry-After) عبور می‌کنند.
+    @app.exception_handler(StarletteHTTPException)
+    async def _http_error_handler(request: Any, exc: StarletteHTTPException) -> JSONResponse:
+        rid = request_id_var.get("")
+        # متن‌های پیش‌فرض انگلیسی Starlette را با پیام فارسی استاندارد جایگزین
+        # می‌کنیم؛ جزئیات واقعی raise-siteها (فارسی) دست‌نخورده می‌مانند.
+        detail = (
+            exc.detail
+            if isinstance(exc.detail, str) and exc.detail not in _ENGLISH_DEFAULT_DETAILS
+            else None
+        )
+        body = _error_body(exc.status_code, detail, rid)
+        if exc.status_code >= 500:
+            logger.warning(
+                "HTTP %s در %s rid=%s detail=%s",
+                exc.status_code, request.url.path, rid, exc.detail,
+            )
+        return JSONResponse(
+            status_code=exc.status_code,
+            content=body,
+            headers=dict(getattr(exc, "headers", None) or {}),
+        )
+
+    @app.exception_handler(RequestValidationError)
+    async def _validation_error_handler(request: Any, exc: RequestValidationError) -> JSONResponse:
+        rid = request_id_var.get("")
+        # فیلدها بدون loc[0] (body/header/query خودش در issue می‌آید) —
+        # بدون نشت مقدار خام سنستیو: فقط نوع خطا و مسیر فیلد.
+        fields = [
+            {
+                "field": ".".join(str(part) for part in err.get("loc", [])[1:]),
+                "location": str(err.get("loc", [""])[0]),
+                "issue": str(err.get("type", "invalid")),
+            }
+            for err in exc.errors()[:20]
+        ]
+        body = _error_body(422, exc.errors()[:20], rid, fields=fields)
+        return JSONResponse(status_code=422, content=body)
+
+    @app.exception_handler(Exception)
+    async def _unhandled_error_handler(request: Any, exc: Exception) -> JSONResponse:
+        # ⭐ نشت اطلاعات: متن استثنای خام هرگز به مصرف‌کننده نمی‌رسد؛
+        # جزئیات کامل با request_id در لاگ است (خطای قابل‌جست‌وجو).
+        rid = request_id_var.get("")
+        logger.error(
+            "unhandled exception rid=%s path=%s",
+            rid, request.url.path, exc_info=exc,
+        )
+        return JSONResponse(status_code=500, content=_error_body(500, None, rid))
 
     @app.on_event("startup")
     async def _startup() -> None:
@@ -213,7 +322,7 @@ def build_app(settings: Settings | None = None) -> FastAPI:
             return {"ok": True, "db": True}
         except Exception:
             logger.warning("healthz: DB ping ناموفق", exc_info=True)
-            raise HTTPException(503, "db unavailable") from None
+            raise HTTPException(503, "db unavailable", headers={"Retry-After": "30"}) from None
 
     @app.get("/readyz", tags=["ops"])
     async def readyz() -> dict[str, Any]:
@@ -245,7 +354,9 @@ def build_app(settings: Settings | None = None) -> FastAPI:
         except Exception:  # noqa: BLE001 — آماری؛ نباید آماده‌بندی را بشکند
             checks["outbox_pending"] = None  # آماری؛ حیاتی نیست
         if not (checks["db"] and checks["storage"]):
-            raise HTTPException(503, detail={"ready": False, **checks})
+            raise HTTPException(
+                503, detail={"ready": False, **checks}, headers={"Retry-After": "30"}
+            )
         return {"ok": True, **checks}
 
     @app.get("/metrics", tags=["ops"])
@@ -258,7 +369,8 @@ def build_app(settings: Settings | None = None) -> FastAPI:
         from sales_hub_messaging import metrics as metrics_mod
         if not metrics_mod.is_enabled():
             raise HTTPException(
-                503, "prometheus_client نصب نیست؛ pip install prometheus_client"
+                503, "prometheus_client نصب نیست؛ pip install prometheus_client",
+                headers={"Retry-After": "60"},
             ) from None
         body, content_type = metrics_mod.metrics_response()
         return Response(content=body, media_type=content_type)

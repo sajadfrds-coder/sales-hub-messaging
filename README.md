@@ -19,6 +19,28 @@
 > **فعال شد (v1.1.0):** workflow روی گیت‌هاب است — تب Actions هر push/PR را
 > می‌گیرد (ruff/compile/pytest/عملکردی روی Python 3.11 و 3.12 + pip-audit).
 > انتشار: پوش تگ `v*` → گیت‌ها + ایمیج نسخه‌دار روی GHCR (`release.yml`).
+
+## قرارداد خطای API (از v1.2.0)
+
+همهٔ خطاها یک بدنهٔ یکسان دارند — کلاینت روی `error.code` شاخه می‌زند (نه پارس متن):
+
+```json
+{
+  "ok": false,
+  "error": {
+    "code": "not_found",        // not_found|method_not_allowed|validation_error|unauthorized|conflict|rate_limited|unavailable|internal_error|…
+    "message": "مسیر درخواستی یافت نشد",   // پیام فارسی انسانی
+    "fields": [ {"field": "Idempotency-Key", "location": "header", "issue": "missing"} ]  // فقط 422
+  },
+  "detail": "…",                  // سازگاری رو به عقب با کلاینت‌های قدیمی
+  "request_id": "ab12cd34ef56"    // هم در بدنه، هم در هدر X-Request-ID — برای پشتیبانی
+}
+```
+
+* هر پاسخ خطا `X-Request-ID` دارد؛ لاگ سرور با همان `request_id` جست‌وجوپذیر است.
+* `429` همیشه `Retry-After` دارد (وب‌هوک: 1s)؛ `503`ها هم (`Retry-After: 30/60`).
+* 500 هرگز متن استثنای داخلی را نشان نمی‌دهد — فقط `request_id` بفرستید، سرور traceback کامل دارد.
+* راستی‌آزمایی خودکار: `scripts/api_ux_audit.py` (گیت CI) — هر رگرسیون قرارداد = شکست CI.
 > راهنمای عملیات: **[`docs/RUNBOOK.md`](docs/RUNBOOK.md)**
 
 ---

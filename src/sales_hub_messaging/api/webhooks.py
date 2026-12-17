@@ -32,6 +32,7 @@ from fastapi.responses import JSONResponse
 
 from sales_hub_messaging.config import Settings
 from sales_hub_messaging.domain.enums import Channel, ConsentEventType
+from sales_hub_messaging.logging_json import request_id_var
 from sales_hub_messaging.rate_limit import InProcessTokenBucket, RateLimiter
 from sales_hub_messaging.sending import outbox
 from sales_hub_messaging.tenancy import store
@@ -105,8 +106,19 @@ def build_webhook_router(pool: Any, settings: Settings) -> APIRouter:
         if not await _get_limiter(request).allow(secret):
             from sales_hub_messaging import metrics as _m
             _m.WEBHOOK_RATE_LIMITED.inc()
+            # ⭐ دور ۱۳: قرارداد یکپارچهٔ خطا + Retry-After (token bucket با
+            # نرخ rps در حداکثر ~1s توکن بعدی آزاد می‌شود) + request_id.
             return JSONResponse(
-                status_code=429, content={"ok": False, "error": "rate_limited"}
+                status_code=429,
+                content={
+                    "ok": False,
+                    "error": {
+                        "code": "rate_limited",
+                        "message": "تعداد درخواست بیش از سقف است — بعداً تلاش کنید",
+                    },
+                    "request_id": request_id_var.get(""),
+                },
+                headers={"Retry-After": "1"},
             )
         from sales_hub_messaging import metrics as _metrics
         _metrics.WEBHOOK_RECEIVED.labels(platform=platform).inc()

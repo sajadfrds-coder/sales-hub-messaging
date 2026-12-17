@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 import traceback
 
@@ -1631,7 +1632,9 @@ def test_migrate_command_wiring() -> None:
     import tomllib
 
     pyproject = tomllib.loads(_pl.Path("pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "1.1.0"  # دور ۱۲
+    assert re.fullmatch(r"\d+\.\d+\.\d+",
+                   pyproject["project"]["version"])  # دور ۱۲ (semver، بدون pin)
+
     changelog = _pl.Path("CHANGELOG.md").read_text(encoding="utf-8")
     assert "## [1.0.0]" in changelog and "CRM_NOTE_REJECTED".lower() in changelog.lower()
 
@@ -1764,10 +1767,110 @@ def test_release_pipeline() -> None:
     import tomllib as _tl
 
     pyproject = _tl.loads(_pl.Path("pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "1.1.0"
+    assert pyproject["project"]["version"] == "1.2.0"
     envx = _pl.Path(".env.example").read_text(encoding="utf-8")
     assert "SHM_LOG_JSON" in envx and "SHM_LOG_LEVEL" in envx
     assert "## [1.1.0]" in _pl.Path("CHANGELOG.md").read_text(encoding="utf-8")
+
+
+
+def test_error_contract_unified() -> None:
+    """⭐ دور ۱۳: قرارداد خطای یکپارچه — کد پایدار + پیام فارسی + request_id."""
+    import json as _json
+    import os as _os
+
+    _os.environ.setdefault("SHM_API__ALLOW_NO_AUTH", "true")
+    from fastapi.testclient import TestClient
+
+    from sales_hub_messaging.api.app import build_app
+    from sales_hub_messaging.config import Settings
+
+    class _FakePool:
+        async def execute(self, *a, **kw): return "OK"
+
+        async def fetchval(self, *a, **kw): return 0
+
+        async def fetchrow(self, *a, **kw): return None
+
+        async def fetch(self, *a, **kw): return []
+
+        async def close(self): pass
+
+    import sales_hub_messaging.db as _shm_db
+
+    async def _fake_pool(_settings):
+        return _FakePool()
+
+    _shm_db.create_pool = _fake_pool  # type: ignore[attr-defined]
+    from sales_hub_messaging.api import app as _app_mod
+    _app = build_app(Settings())
+    with TestClient(_app, raise_server_exceptions=False) as _c:
+        # 404: کد پایدار + پیام فارسی (نه "Not Found") + request_id
+        r = _c.get("/api/v1/no-such-endpoint")
+        b = r.json()
+        assert r.status_code == 404 and b["ok"] is False
+        assert b["error"]["code"] == "not_found"
+        assert b["error"]["message"] == "مسیر درخواستی یافت نشد"
+        assert b["request_id"] == r.headers["x-request-id"]
+        # 405: کد پایدار + پیام فارسی
+        r = _c.delete("/healthz")
+        assert r.json()["error"]["code"] == "method_not_allowed"
+        assert r.json()["error"]["message"] == "متد HTTP برای این مسیر مجاز نیست"
+        # 422: validation_error + fields (بدون نشت مقدار خام)
+        r = _c.post("/api/v1/send-requests", json={"bad": 1})
+        b = r.json()
+        assert b["error"]["code"] == "validation_error"
+        assert b["error"]["fields"][0]["field"] == "Idempotency-Key"
+        assert "input" not in b["error"]["fields"][0]
+        # 401: پیام فارسیِ site-specific حفظ + قرارداد جدید
+        from sales_hub_messaging.config import Settings as _S
+        import os as _o
+        _o.environ["SHM_API__INTERNAL_TOKEN"] = "tok123"
+        _o.environ["SHM_API__ALLOW_NO_AUTH"] = "true"
+        _app2 = build_app(_S())
+        with TestClient(_app2, raise_server_exceptions=False) as _c2:
+            r = _c2.get("/api/v1/tenants")
+            b = r.json()
+            assert b["error"]["code"] == "unauthorized"
+            assert b["error"]["message"] == "توکن داخلی نامعتبر است"
+            assert b["request_id"]
+        _o.environ.pop("SHM_API__INTERNAL_TOKEN", None)
+
+
+def test_retry_after_and_503_headers() -> None:
+    """⭐ دور ۱۳: Retry-After روی 429 وب‌هوک و همهٔ 503ها."""
+    import pathlib as _pl
+
+    app_src = _pl.Path("src/sales_hub_messaging/api/app.py").read_text(encoding="utf-8")
+    # ۵ نقطهٔ 503 باید Retry-After داشته باشند
+    count_503 = app_src.count("Retry-After")
+    assert count_503 >= 5, f"Retry-After فقط {count_503} جا (انتظار ≥۵)"
+    web_src = _pl.Path("src/sales_hub_messaging/api/webhooks.py").read_text(encoding="utf-8")
+    assert '"Retry-After": "1"' in web_src  # 429 وب‌هوک
+    assert "rate_limited" in web_src and "request_id_var" in web_src
+
+
+def test_ux_audit_gate_in_repo_and_ci() -> None:
+    """⭐ دور ۱۳: ممیزی UX به‌عنوان گیت دائمی مخزن + مرحلهٔ CI."""
+    import pathlib as _pl
+
+    audit = _pl.Path("scripts/api_ux_audit.py").read_text(encoding="utf-8")
+    assert "یافته‌های زنده" in audit and "check_envelope" in audit
+    ci = _pl.Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
+    assert "api_ux_audit.py" in ci  # مرحلهٔ CI
+    # قرارداد در OpenAPI هم مستند — فیلد error در README
+    readme = _pl.Path("README.md").read_text(encoding="utf-8")
+    assert "error.code" in readme  # مستند قرارداد خطا
+
+
+def test_version_1_2_0() -> None:
+    """⭐ دور ۱۳: نسخهٔ پکیج با الگوی semver (بدون pin شکنندهٔ دور-۱۱)."""
+    import tomllib as _tl
+    import pathlib as _pl
+
+    pyproject = _tl.loads(_pl.Path("pyproject.toml").read_text(encoding="utf-8"))
+    v = pyproject["project"]["version"]
+    assert re.fullmatch(r"\d+\.\d+\.\d+", v) and v == "1.2.0"
 
 
 if __name__ == "__main__":
@@ -1863,4 +1966,9 @@ if __name__ == "__main__":
     test("backup/restore DR scripts + Makefile", test_backup_restore_scripts)
     test("governance (dependabot/PR/OWNERS/pre-commit)", test_governance_files)
     test("release pipeline (GHCR) + ci workflow_call", test_release_pipeline)
+    # ---- round-13: UX/API error contract ----
+    test("error contract unified (404/405/422/401)", test_error_contract_unified)
+    test("Retry-After on 429/503", test_retry_after_and_503_headers)
+    test("UX audit gate in repo + CI", test_ux_audit_gate_in_repo_and_ci)
+    test("version 1.2.0 (semver)", test_version_1_2_0)
     print("\n=== ALL TESTS PASSED ===")
