@@ -228,6 +228,13 @@ class ApiSettings(BaseModel):
     # ⭐ بک‌اند توزیع‌شده: اگر تنظیم شود، rate limiter از Redis (atomیک Lua) استفاده
     # می‌کند تا چند نمونه پشت LB یک سقف مشترک داشته باشند. خالی → در-فرایندی.
     rate_limit_redis_url: str = ""
+    # ⭐ دستورهای ربات بله (آپدیت سنگین دوم):
+    # /stop|لغو → لغو رضایت + لغو ارسال‌های در صف (بدون پیام پاسخ — compliance).
+    # /help|راهنما → پاسخ راهنمای متنی (billable، فقط به درخواست خودِ مشتری).
+    bot_help_enabled: bool = True
+    # پاسخ خودکار به بقیهٔ پیام‌های متنی مشتری در بله — پیش‌فرض خاموش تا هیچ
+    # پیام billable اضافی نرود. /start، /stop و /help مستثنا هستند.
+    bot_auto_reply_text: str = ""
 
 
 class Settings(BaseSettings):

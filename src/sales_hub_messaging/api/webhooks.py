@@ -62,6 +62,21 @@ WELCOME_PLAIN = (
     "برایتان ارسال می‌شود."
 )
 
+# ⭐ دستورهای ربات بله (آپدیت سنگین دوم) — املاهای متداول لغو اشتراک در
+# پیام‌رسان‌های ایرانی هم پوشش داده می‌شود (کاربر «لغو ۱۱»/«لغو11» می‌زند).
+_STOP_COMMANDS = frozenset({
+    "/stop", "stop", "unsubscribe", "لغو", "لغو اشتراک", "لغو11", "لغو ۱۱",
+})
+_HELP_COMMANDS = frozenset({"/help", "help", "راهنما"})
+_HELP_TEXT = (
+    "راهنمای ربات:\n"
+    "• ارسال فایل و پیام ما در همین گفتگو انجام می‌شود؛ برای دریافت فایل‌های "
+    "جدید لازم نیست کاری کنید.\n"
+    "• «/help» یا «راهنما» → همین پیام.\n"
+    "• «/stop» یا «لغو» → توقف کامل پیام‌ها؛ هر زمان دوباره «/start» بزنید "
+    "دوباره فعال می‌شوید."
+)
+
 # fallback در-فرایندی: اگر app.state.rate_limiter ساخته نشده باشد (مثلاً تست)
 # از این نمونهٔ سبک استفاده می‌شود. در استقرار واقعی، app در startup یک
 # limiter (در-فرایندی یا Redis) می‌سازد و روی app.state می‌گذارد.
@@ -173,6 +188,40 @@ def build_webhook_router(pool: Any, settings: Settings) -> APIRouter:
                     logger.exception(
                         "webhook: ثبت سابقهٔ پیام ورودی ناموفق (tenant=%s) — "
                         "پردازش وب‌هوک ادامه می‌یابد", tenant_id[:8],
+                    )
+            # ⭐ دستورهای ربات بله (آپدیت سنگین دوم): /stop و /help — فقط بله.
+            # ترتیب مهم است: سابقهٔ CRM بالا با رضایتِ هنوز-GRANTED ثبت شد؛
+            # بعد از آن /stop رضایت را لغو می‌کند تا خودِ پیامِ لغو هم در
+            # پرونده بماند ولی ارسال‌های بعدی بلاک شوند.
+            if channel is Channel.BALE:
+                lowered = text.lower().strip()
+                if lowered in _STOP_COMMANDS:
+                    try:
+                        await _handle_stop_command(
+                            pool, tenant_id, channel, chat_id, text, update_key
+                        )
+                        return {"ok": True, "action": "unsubscribed"}
+                    except Exception:
+                        logger.exception(
+                            "webhook: پردازش /stop ناموفق (tenant=%s) — "
+                            "لغو در reaper هم sweep می‌شود", tenant_id[:8],
+                        )
+                elif lowered in _HELP_COMMANDS and settings.api.bot_help_enabled:
+                    asyncio.get_running_loop().create_task(
+                        _reply_bot_text(
+                            pool, settings, tenant_id, channel, chat_id,
+                            _HELP_TEXT,
+                            f"botcmd:help:{tenant_id}:{update_key}",
+                        )
+                    )
+                    return {"ok": True, "action": "help_sent"}
+                elif settings.api.bot_auto_reply_text:
+                    asyncio.get_running_loop().create_task(
+                        _reply_bot_text(
+                            pool, settings, tenant_id, channel, chat_id,
+                            settings.api.bot_auto_reply_text,
+                            f"botcmd:auto:{tenant_id}:{update_key}",
+                        )
                     )
             return {"ok": True, "ignored": "not_start"}
 
@@ -420,6 +469,77 @@ async def _bind_start(
             pool, origin_contact_id, ConsentEventType.STARTED, source="webhook_start"
         )
     return bool(identity)
+
+
+async def _handle_stop_command(
+    pool: Any,
+    tenant_id: str,
+    channel: Channel,
+    chat_id: str,
+    text: str,
+    update_key: str | None,
+) -> None:
+    """دستور /stop مشتری در بله → لغو رضایت + لغو ارسال‌های در صف.
+
+    ⭐ compliance: هیچ پیام پاسخی بعد از لغو فرستاده نمی‌شود (حتی تأیید
+    لغو) — هر پیامِ پس‌از-لغو ارسال‌به-مخاطبِ REVOKED است. مشتری پاسخ را از
+    همین ترتیبِ استاندارد می‌فهمد: «توقف فوری، بدون پیام بعدی».
+    """
+    contact_id = await outbox.find_contact_id(pool, tenant_id, channel.value, chat_id)
+    if contact_id is None:
+        # چتِ ناشناس (bind نشده) — لغو معنا ندارد؛ هیچ‌چیز ذخیره نمی‌شود.
+        logger.info(
+            "webhook: /stop از چت ناشناس (tenant=%s chat=%s) — نادیده",
+            tenant_id[:8], chat_id,
+        )
+        return
+    await outbox.record_consent(
+        pool,
+        contact_id,
+        ConsentEventType.REVOKED,
+        source="bot_command",
+    )
+    # لغو فوریِ آیتم‌های در صف (به‌جای انتظار برای چرخهٔ بعدی reaper).
+    cancelled = await outbox.cancel_items_for_revoked_contacts(pool)
+    logger.info(
+        "webhook: لغو اشتراک با دستور مشتری contact=%s tenant=%s "
+        "cancelled_swept=%s key=%s",
+        contact_id[:8] if contact_id else "-",
+        tenant_id[:8],
+        cancelled,
+        update_key or "-",
+    )
+
+
+async def _reply_bot_text(
+    pool: Any,
+    settings: Settings,
+    tenant_id: str,
+    channel: Channel,
+    chat_id: str,
+    text: str,
+    idempotency_key: str | None,
+) -> None:
+    """پاسخ متنی مستقیم ربات (help/auto) — best-effort، خطا پاسخ را نمی‌شکند.
+
+    الگوی همان ``_send_welcome``: آداپتورِ اتصالِ همان مستأجر + کلید
+    idempotency پایدار (dedup سمت سفیر) تا تحویل تکراری وب‌هوک پیام دوباره
+    نفرستد.
+    """
+    from sales_hub_messaging.tenancy.adapters import build_adapter
+
+    try:
+        config = await store.get_connection_config(pool, tenant_id, channel)
+        adapter = build_adapter(channel, config or {}, settings)
+        try:
+            await adapter.send_text(chat_id, text, idempotency_key=idempotency_key)
+        finally:
+            await adapter.close()
+    except Exception:
+        logger.warning(
+            "پاسخ ربات ناموفق بود (chat_id=%s, tenant=%s)",
+            chat_id, tenant_id[:8], exc_info=True,
+        )
 
 
 async def _send_welcome(

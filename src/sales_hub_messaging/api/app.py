@@ -423,6 +423,88 @@ def build_app(settings: Settings | None = None) -> FastAPI:
             "note": "ثبت واقعی در پرونده توسط crm-sync-worker انجام می‌شود.",
         }
 
+    @app.get("/api/v1/contacts/{contact_id}/crm-history", tags=["crm"])
+    async def contact_crm_history(
+        contact_id: str, requester: Requester = Depends(require_requester)
+    ) -> dict[str, Any]:
+        """خط زمانی «سابقهٔ بله/پیامک» یک مخاطب — نمای پروندهٔ مشتری از سمت ما.
+
+        همهٔ ردیف‌های صف/ثبت‌شدهٔ ``crm_activity_sync`` آن مخاطب با جهت
+        (ورودی/خروجی)، وضعیت سینک، متن سابقه و خطای آخر — تا کارشناس بدون
+        رفتن به پیام‌گستر ببیند چه چیزی از این مخاطب در پرونده ثبت شده است.
+        """
+        async with app.state.pool.acquire() as conn:
+            contact = await conn.fetchrow(
+                """
+                SELECT id, crm_identity_id, platform, tenant_id
+                FROM customer_messenger_contacts WHERE id=$1::uuid
+                """,
+                contact_id,
+            )
+            if contact is None:
+                raise HTTPException(404, "مخاطب یافت نشد")
+            if not requester.admin and str(contact["tenant_id"]) != requester.tenant_id:
+                raise HTTPException(403, "این مخاطب متعلق به مستأجر شما نیست")
+            rows = await conn.fetch(
+                """
+                SELECT id, status, idempotency_key, payload, crm_note_id,
+                       attempt_count, last_error, created_at, done_at
+                FROM crm_activity_sync
+                WHERE crm_identity_id = $1
+                ORDER BY created_at DESC LIMIT 200
+                """,
+                contact["crm_identity_id"],
+            )
+        history = []
+        for r in rows:
+            payload = r["payload"] if isinstance(r["payload"], dict) else {}
+            history.append(
+                {
+                    "id": str(r["id"]),
+                    "status": r["status"],
+                    "direction": payload.get("direction", "outbound"),
+                    "platform": payload.get("platform"),
+                    "preview": (
+                        (payload.get("text") or payload.get("message_text") or "")[:140]
+                    ),
+                    "idempotency_key": r["idempotency_key"],
+                    "crm_note_id": r["crm_note_id"],
+                    "attempt_count": r["attempt_count"],
+                    "last_error": r["last_error"],
+                    "created_at": r["created_at"].isoformat(),
+                    "done_at": r["done_at"].isoformat() if r["done_at"] else None,
+                }
+            )
+        return {"contact_id": contact_id, "count": len(history), "history": history}
+
+    @app.post("/api/v1/crm-sync/{row_id}/retry", tags=["crm"])
+    async def crm_sync_retry(
+        row_id: str, _: None = Depends(require_token)
+    ) -> dict[str, Any]:
+        """بازگرداندن ردیف NEEDS_REVIEW/FAILED به صف — پس از رفع علت (مدیر).
+
+        مثال: CRM ثبت شده و مسیر note درست شده → retry بزنید؛ worker همان ردیف
+        را با همان idempotency_key دوباره ثبت می‌کند (dedup سمت گیت‌وی فعال است).
+        """
+        async with app.state.pool.acquire() as conn:
+            result = await conn.execute(
+                """
+                UPDATE crm_activity_sync
+                SET status='PENDING', next_attempt_at=now(),
+                    claimed_at=NULL, claimed_by=NULL, last_error=NULL,
+                    attempt_count=0, updated_at=now()
+                WHERE id=$1::uuid AND status IN ('NEEDS_REVIEW', 'FAILED')
+                """,
+                row_id,
+            )
+        requeued = int(result.split()[-1])
+        if requeued == 0:
+            raise HTTPException(
+                404,
+                "ردیف یافت نشد یا در وضعیت قابل retry نیست (NEEDS_REVIEW/FAILED).",
+            )
+        return {"ok": True, "requeued": requeued, "row_id": row_id}
+
     @app.get("/api/v1/payload-example", tags=["docs"], include_in_schema=False)
     async def payload_example() -> dict[str, Any]:
         return json.loads(_EXAMPLE)

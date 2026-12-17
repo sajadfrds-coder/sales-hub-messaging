@@ -211,9 +211,13 @@ src/sales_hub_messaging/
 │   ├── campaign.py        ⭐ کمپین هوشمند — مسیریابی خودکار (بات/پیامک) مخاطبین CRM
 │   ├── start_link.py      لینک استارت ربات (حل کلد-استارت؛ فقط اولین پیام هر مقصد)
 │   ├── worker.py          ارسال، pacing per (مستأجر, کانال)، backoff، تفکیک UNKNOWN
-│   └── reaper.py          worker_lost → UNKNOWN، consent_revoked → CANCELLED
-├── crm/payamgostar.py     SaveBusinessNote (SOAP/zeep) + dedup + verify_connection
-├── crm_sync/worker.py     worker مستقل همگام‌سازی CRM (per-tenant gateway)
+│   ├── reaper.py          worker_lost → UNKNOWN، consent_revoked → CANCELLED
+│   └── reconcile.py       ⭐ گزارش تحویل SMS.ir — UNKNOWN → قطعی + سابقهٔ CRM
+├── crm/payamgostar.py     ⭐ ثبت سابقهٔ مشتری — REST-first (note/create) + SOAP پشبان + dedup
+├── crm_sync/
+│   ├── worker.py          worker ثبت سابقه در پروندهٔ مشتری (per-tenant gateway)
+│   ├── backfill.py        انتقال سوابق — تاریخچهٔ بله/سفیر/پیامک → صف CRM
+│   └── render.py          رندر سابقهٔ ورودی/خروجی (BusinessNote فارسی)
 ├── tenancy/               ⭐ فاز R&D: چندمستأجری
 │   ├── store.py           مستأجران/کلیدهای API/اتصال‌ها/CRM رمزنگاری‌شده
 │   ├── adapters.py        TenantAdapterRegistry — آداپتور اختصاصی هر مستأجر
@@ -224,7 +228,46 @@ src/sales_hub_messaging/
     └── webhooks.py        ⭐ وب‌هوک استارت ربات — اتصال خودکار chat_id به مشتری CRM
 ```
 
-## ۸) مراجع رسمی
+## ۸) سینک «سابقهٔ مشتری» (بله/سفیر/پیامک ↔ پیام‌گستر) + ربات + reconcile
+
+هر تماس با مشتری در **پروندهٔ مشتری پیام‌گستر** (BusinessNote) ثبت می‌شود — فقط
+کانال‌های مجاز (بله، سفیر، پیامک SMS.ir)؛ ایتا/روبیکا/تلگرام هرگز سینک نمی‌شوند
+حتی اگر در پیکربندی بیایند:
+
+- **خروجی** — پایانِ هر مقصد COMPLETED/UNKNOWN → سابقهٔ غنی (متن، فایل‌ها، وضعیت
+  تحویل، شناسهٔ پیام، کد پیگیری). FAILED/CANCELLED سابقهٔ کاذب نمی‌سازند.
+- **ورودی** — هر پیام واقعی مشتری در بله (سؤال/پاسخ) و خودِ /start → سابقهٔ
+  «پیام دریافتی/استارت ربات» با زمانِ واقعی پیام؛ فقط مخاطبِ بسته‌شدهٔ GRANTED.
+- **انتقال سوابق (backfill)** — تاریخچهٔ موجود از DB خودمان بازپخش می‌شود:
+
+```bash
+python -m sales_hub_messaging crm-backfill --tenant <uuid> --days 30
+# یا از API: POST /api/v1/crm-sync-backfill  {"days": 30, "include_starts": true}
+```
+
+- **وضعیت صف** — `GET /api/v1/crm-sync-queue` (شمارش هر وضعیت + آخرین خطا)؛
+  خط‌زمانی پروندهٔ یک مخاطب — `GET /api/v1/contacts/{id}/crm-history`؛
+  ردیف NEEDS_REVIEW پس از رفع علت — `POST /api/v1/crm-sync/{row_id}/retry`.
+- **worker ثبت در پرونده** — `python -m sales_hub_messaging crm-sync-worker`
+  (REST-first: note/create با تشخیص خودکار مسیر/فیلد؛ SOAP پشبان برای نصب‌های
+  قدیمی). dedup با `dedup_marker = idempotency_key` → retry بعد از timeout
+  یادداشت تکراری نمی‌سازد. خاموش‌کردن نوشتن: `SHM_CRM__WRITE_BACK_ENABLED=false`.
+- **دستورهای ربات بله** — `/help`/«راهنما» (پاسخ راهنما)، `/stop`/«لغو»
+  (لغو رضایت + لغو فوری ارسال‌های در صف؛ **بدون هیچ پیام پاسخی** — compliance).
+  پاسخ خودکار به بقیهٔ پیام‌ها پیش‌فرض خاموش است:
+  `SHM_API__BOT_AUTO_REPLY_TEXT="پیام شما ثبت شد؛ به‌زودی پاسخ می‌دهیم."`
+- **Reconcile تحویل پیامک** — آیتم‌های UNKNOWN پیامک با گزارش رسمی SMS.ir
+  (`GET /v1/send/{message_id}/` از پکیج مرجع IPeCompany) قطعی می‌شوند:
+  «رسیده به گوشی» → ACCEPTED + سابقهٔ CRM؛ «فیلتر/نرسیدهٔ قطعی» → FAILED؛
+  بقیه صبر می‌کنند تا افق ۴۸ ساعت. طبقه‌بندی محافظه‌کارانه است و مقدار
+  ناشناخته هرگز FAILED نمی‌سازد:
+
+```bash
+python -m sales_hub_messaging sms-reconcile            # daemon (هر ۱۲۰s)
+python -m sales_hub_messaging sms-reconcile --once     # برای cron/systemd
+```
+
+## ۹) مراجع رسمی
 
 - پیام‌گستر — پورتال وب‌سرویس: <https://developer.payamgostar.com/soap-docs/>
 - بله — مستندات Bot API: <https://docs.bale.ai> (فارسی) · BotFather: <https://ble.ir/botfather>

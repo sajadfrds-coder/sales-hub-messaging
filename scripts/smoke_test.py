@@ -333,23 +333,30 @@ def test_crm_gateway_write_methods() -> None:
 
 
 def test_bale_only_sync_gate() -> None:
-    """⭐ گاردِ «فقط و فقط بله»: gate_sync_channels هیچ کانال غیر-بله‌ای را
-    عبور نمی‌دهد — حتی اگر پیکربندی صریحاً نامش را بیاورد."""
+    """⭐ گاردِ کانال‌های سینک (آپدیت سنگین دوم: بله + سفیر + پیامک):
+    فقط خانوادهٔ مجاز عبور می‌کند — ایتا/روبیکا/تلگرام هرگز حتی اگر فهرست
+    شوند؛ خالی/None → پیش‌فرض کامل (بله، سفیر، smsir)."""
     from sales_hub_messaging.sending.outbox import (
         DEFAULT_SYNC_CHANNELS,
+        RECONCILED_SYNC_CHANNELS,
+        SYNC_ALLOWED_CHANNELS,
         gate_sync_channels,
     )
 
+    assert DEFAULT_SYNC_CHANNELS == frozenset({"bale", "bale_safir", "smsir"})
+    assert SYNC_ALLOWED_CHANNELS == frozenset({"bale", "bale_safir", "smsir"})
+    assert RECONCILED_SYNC_CHANNELS == frozenset({"smsir"})
     assert gate_sync_channels("bale") == frozenset({"bale"})
     assert gate_sync_channels("bale_safir") == frozenset({"bale_safir"})
     assert gate_sync_channels("bale,bale_safir") == frozenset({"bale", "bale_safir"})
-    assert gate_sync_channels(["bale", "bale_safir"]) == frozenset({"bale", "bale_safir"})
-    # کانال‌های غیر-بله هرگز عبور نمی‌کنند
+    assert gate_sync_channels(["bale", "bale_safir", "smsir"]) == (
+        frozenset({"bale", "bale_safir", "smsir"})
+    )
+    # کانال‌های غیر-مجاز هرگز عبور نمی‌کنند
     assert gate_sync_channels("eitaa") == DEFAULT_SYNC_CHANNELS
     assert gate_sync_channels("eitaa,rubika,telegram_bot") == DEFAULT_SYNC_CHANNELS
     assert gate_sync_channels("eitaa,bale") == frozenset({"bale"})
-    assert gate_sync_channels("smsir,bale_safir") == frozenset({"bale_safir"})
-    # پیکربندی خالی/None → پیش‌فرض بله
+    # پیکربندی خالی/None → پیش‌فرض کامل
     assert gate_sync_channels("") == DEFAULT_SYNC_CHANNELS
     assert gate_sync_channels(None) == DEFAULT_SYNC_CHANNELS
 
@@ -513,6 +520,130 @@ def test_migration_011_inbound_activity() -> None:
     text = mig.read_text(encoding="utf-8")
     assert "ALTER COLUMN target_id DROP NOT NULL" in text
     assert "DROP CONSTRAINT IF EXISTS crm_activity_sync_target_id_key" in text
+
+
+# ---- round-9: بله + پیام‌گستر + اسمس (reconcile تحویل پیامک + دستورهای ربات) ----
+
+
+def test_smsir_delivery_classifier() -> None:
+    """⭐ کلاسیفایر محافظه‌کارانهٔ گزارش تحویل SMS.ir — مقدار ناشناخته هرگز
+    FAILED قطعی نمی‌سازد (reconcile فقط روی نشانهٔ صریح فلپ می‌زند)."""
+    from sales_hub_messaging.adapters.smsir import DeliveryStatus, classify_delivery
+
+    # رسیده به گوشی (فارسی/انگلیسی/کد ۱)
+    assert classify_delivery({"data": {"DeliveredStatus": "رسیده به گوشی"}})[0] == (
+        DeliveryStatus.DELIVERED
+    )
+    assert classify_delivery({"data": {"status": "Delivered"}})[0] == (
+        DeliveryStatus.DELIVERED
+    )
+    assert classify_delivery({"data": {"status": "1"}})[0] == DeliveryStatus.DELIVERED
+    # نرسیدهٔ قطعی
+    assert classify_delivery({"data": {"status": "فیلتر شده"}})[0] == (
+        DeliveryStatus.NOT_DELIVERED
+    )
+    assert classify_delivery({"data": {"status": "نرسیده به گوشی"}})[0] == (
+        DeliveryStatus.NOT_DELIVERED
+    )
+    # در صف/در حال ارسال → صبر
+    assert classify_delivery({"data": {"status": "در صف ارسال"}})[0] == (
+        DeliveryStatus.PENDING
+    )
+    # ناشناخته → UNKNOWN (بدون فلپ) — حتی عدد بی‌معنی یا بدنهٔ غریب
+    assert classify_delivery({"data": {"status": "42"}})[0] == DeliveryStatus.UNKNOWN
+    assert classify_delivery({"data": {}})[0] == DeliveryStatus.UNKNOWN
+    assert classify_delivery({})[0] == DeliveryStatus.UNKNOWN
+    assert classify_delivery({"data": "not-a-dict"})[0] == DeliveryStatus.UNKNOWN
+
+
+def test_smsir_report_message_method() -> None:
+    """⭐ آداپتور SMS.ir: report_message با GET رسمی /v1/send/{id}/."""
+    import inspect
+
+    from sales_hub_messaging.adapters.smsir import SmsIrAdapter
+
+    assert hasattr(SmsIrAdapter, "report_message")
+    src = inspect.getsource(SmsIrAdapter.report_message)
+    assert "v1/send/{message_id}/" in src, "must use the official GET path"
+    assert "DeliveryProbeError" in src
+
+
+def test_reconcile_wiring() -> None:
+    """⭐ reconcile: UNKNOWNهای smsir → گزارش رسمی → فقط فلپِ صریح →
+    finalize_item (بازنویسی UNKNOWN فقط) → سابقهٔ CRM در نقطهٔ حقیقت."""
+    import inspect
+
+    from sales_hub_messaging.sending import reconcile
+
+    src = inspect.getsource(reconcile.reconcile_sms_delivery)
+    assert "ItemStatus.ACCEPTED" in src and "ItemStatus.FAILED" in src
+    assert "outbox.finalize_item" in src
+    assert "classify_delivery" in src
+    assert "sync_channels=sync_channels" in src, "flip must enqueue CRM with the gate"
+    q = inspect.getsource(reconcile._fetch_unknown_sms_items)
+    assert "t.platform = 'smsir'" in q
+    assert "i.status = 'UNKNOWN'" in q
+    assert "external_message_id IS NOT NULL" in q
+    assert "horizon" in q or "hours" in q
+
+
+def test_outbox_unknown_reconcile_skip() -> None:
+    """⭐ outbox: برای کانال‌های reconciled، UNKNOWN فوراً سابقه نمی‌گیرد —
+    سابقهٔ UNKNOWN در پرونده می‌نشست و هیچ اصلاح نمی‌شد."""
+    import inspect
+
+    from sales_hub_messaging.sending import outbox
+
+    src = inspect.getsource(outbox._maybe_create_crm_sync)
+    assert "RECONCILED_SYNC_CHANNELS" in src
+    assert 'target_status == "UNKNOWN"' in src
+    # و برای کانال‌های بله/سفیر سابقهٔ UNKNOWN با هشدار همچنان ساخته می‌شود
+    assert '"COMPLETED", "UNKNOWN"' in src
+
+
+def test_bot_commands_wiring() -> None:
+    """⭐ دستورهای ربات بله: /stop (لغو رضایت + لغو صف، بدون پیام پاسخ —
+    compliance) و /help (پاسخ راهنما با idempotency) — فقط کانال بله."""
+    import inspect
+
+    from sales_hub_messaging.api import webhooks
+
+    src = inspect.getsource(webhooks)
+    assert "_STOP_COMMANDS" in src and "_HELP_COMMANDS" in src
+    assert "/unsubscribe" in src or "لغو" in src
+    assert "channel is Channel.BALE" in src, "commands are Bale-only"
+    stop = inspect.getsource(webhooks._handle_stop_command)
+    assert "record_consent" in stop
+    assert "ConsentEventType.REVOKED" in stop
+    assert "cancel_items_for_revoked_contacts" in stop, "cancel pending sends now"
+    # هیچ send_text در مسیر لغو (compliance: هیچ پیام بعد از REVOKED)
+    assert "send_text" not in stop
+    reply = inspect.getsource(webhooks._reply_bot_text)
+    assert "idempotency_key" in reply, "duplicate delivery must not double-send"
+    # پرچم‌های پیکربندی
+    from sales_hub_messaging.config import Settings
+
+    s = Settings()
+    assert s.api.bot_help_enabled is True
+    assert s.api.bot_auto_reply_text == "", "auto-reply default off (billable)"
+    # هلپر جست‌وجوی مخاطب برای دستور ربات
+    assert hasattr(webhooks.outbox, "find_contact_id")
+
+
+def test_crm_ux_v2_endpoints() -> None:
+    """⭐ UX دور دوم: خط زمانی پروندهٔ هر مخاطب + retry NEEDS_REVIEW."""
+    import inspect
+
+    from sales_hub_messaging.api import app as app_mod
+
+    src = inspect.getsource(app_mod)  # endpointها closure داخل build_app هستند
+    assert "/api/v1/contacts/{contact_id}/crm-history" in src
+    assert "/api/v1/crm-sync/{row_id}/retry" in src
+    assert "crm_identity_id = $1" in src
+    assert "requester.tenant_id" in src, "tenant scoping enforced"
+    assert "NEEDS_REVIEW', 'FAILED'" in src
+    assert "attempt_count=0" in src
+    assert "این مخاطب متعلق به مستأجر شما نیست" in src
 
 
 def test_contact_sync_pace_and_caps() -> None:
@@ -1266,6 +1397,13 @@ if __name__ == "__main__":
     test("worker passes sync_channels to finalize", test_worker_passes_sync_channels)
     test("migration 011 (target_id nullable)", test_migration_011_inbound_activity)
     test("read-only→write: crm-sync worker real drain", test_crm_sync_worker_real_drain)
+    # ---- round-9: بله + پیام‌گستر + اسمس ----
+    test("SMS.ir delivery classifier (defensive)", test_smsir_delivery_classifier)
+    test("SMS.ir report_message (official GET path)", test_smsir_report_message_method)
+    test("sms reconcile wiring (UNKNOWN→truth→CRM)", test_reconcile_wiring)
+    test("outbox UNKNOWN-skip for reconciled channels", test_outbox_unknown_reconcile_skip)
+    test("bale bot commands (/stop compliance, /help)", test_bot_commands_wiring)
+    test("crm UX v2 (contact history + retry)", test_crm_ux_v2_endpoints)
     test("contact-sync pace + hard caps + advisory lock", test_contact_sync_pace_and_caps)
     test("contact-sync incremental ModifyDate filter + safe fallback", test_contact_sync_incremental_filter)
     test("verify cooldown per-tenant (account-lock guard)", test_verify_cooldown_logic)

@@ -42,6 +42,73 @@ _PHONE_RE = re.compile(r"^989\d{9}$")  # موبایل ایران: 98 + 9 + 9 ر�
 MAX_SMS_TEXT_CHARS = 918  # 6×153 (GSM) یا 6×67 (UCS-2 فارسی) — سقف محافظه‌کارانه
 
 
+# ------------------------------------------------------------------ delivery
+
+
+class DeliveryProbeError(Exception):
+    """گزارش تحویل (report_message) قابل دریافت/معتبر نبود — نه نتیجهٔ ارسال."""
+
+
+class DeliveryStatus:
+    """وضعیت تحویلِ طبقه‌بندی‌شده — فقط مقادیر قطعی فلپ می‌شوند."""
+
+    DELIVERED = "DELIVERED"        # رسیده به گوشی — فقط این UNKNOWN→ACCEPTED می‌کند
+    NOT_DELIVERED = "NOT_DELIVERED"  # فیلتر/نرسیدهٔ قطعی — UNKNOWN→FAILED
+    PENDING = "PENDING"            # در صف/در حال ارسال — صبر (UNKNOWN می‌ماند)
+    UNKNOWN = "UNKNOWN"            # ناشناخته — صبر (هرگز فلپ قطعی نمی‌زنیم)
+
+
+#: نشانه‌های «رسیده به گوشی» — متن پنل (فارسی) + متداول انگلیسی + کد ۱ پنل.
+#: ⚠️ نگاشت عددی ۱ (delivered) بر اساس قرارداد status=1 در پاسخ‌های پنل است؛
+#: مقدار ناشناخته هرگز به این نبضه نمی‌افتد (defensive).
+_DELIVERED_MARKS = ("رسیده به گوشی", "تحویل", "delivered")
+_NOT_DELIVERED_MARKS = (
+    "نرسیده به گوشی", "فیلتر", "شماره اشتباه", "blacklist",
+    "undelivered", "not delivered", "failed", "invalid",
+)
+_PENDING_MARKS = ("در صف", "در حال ارسال", "ارسال شده به مخابرات", "pending", "queue")
+
+
+def classify_delivery(response: dict[str, Any]) -> tuple[str, str]:
+    """طبقه‌بندی محافظه‌کارانهٔ پاسخ گزارش تحویل SMS.ir.
+
+    ورودی: پاسخ JSON آمد از ``report_message`` (``status``/``data`` و چند
+    املای ممکنِ فیلد وضعیت). خروجی: (DeliveryStatus، توضیح کوتاه).
+
+    قاعدهٔ طلایی reconcile: «UNKNOWN قطعی‌سازی نمی‌شود» — فقط نشانه‌های
+    صریحِ رسیده/نرسیدهٔ قطعی فلپ می‌زنند؛ هر چیز دیگری PENDING/UNKNOWN
+    می‌ماند تا چرخهٔ بعدی. هیچ عدد/متنی که شناخته نشود هیچ‌وقت FAILED نمی‌سازد.
+    """
+    data = response.get("data") if isinstance(response.get("data"), dict) else {}
+    # چند املای ممکن فیلد وضعیت — پکیج رسمی parse نمی‌کند، پس defensive می‌گیریم.
+    raw = ""
+    for key in ("DeliveredStatus", "delivered_status", "deliveredStatus",
+                "status", "Status", "deliveryStatus"):
+        value = data.get(key)
+        if value is not None and str(value).strip():
+            raw = str(value).strip()
+            break
+    if raw == "":
+        # در پکیج رسمی status=1 یعنی درخواست موفق (نه تحویل!) — پس فقط
+        # «1» را delivered نمی‌گیریم مگر در فیلد وضعیتِ بالا.
+        return DeliveryStatus.UNKNOWN, "فیلد وضعیت تحویل در پاسخ نبود"
+    norm = raw.lower()
+    # ⚠️ ترتیب مهم: «نرسیده به گوشی» زیررشتهٔ «رسیده به گوشی» است (نِ پیوسته)
+    # — نشانه‌های NOT_DELIVERED باید قبل از DELIVERED چک شوند وگرنه پیامکِ
+    # نرسیده «رسیده» طبقه‌بندی می‌شد (باگ واقعی که تست گرفت).
+    if any(m in raw or m in norm for m in _NOT_DELIVERED_MARKS):
+        return DeliveryStatus.NOT_DELIVERED, raw
+    if any(m in raw or m in norm for m in _DELIVERED_MARKS):
+        return DeliveryStatus.DELIVERED, raw
+    if any(m in raw or m in norm for m in _PENDING_MARKS):
+        return DeliveryStatus.PENDING, raw
+    # عدد خام؟ «1» در پنل sms.ir در فیلد وضعیت = رسیده (قرارداد پنل)؛ بقیه
+    # اعداد ناشناخته‌اند → UNKNOWN (بدون فلپ قطعی).
+    if norm in {"1", "true"}:
+        return DeliveryStatus.DELIVERED, f"کد وضعیت ۱ (delivered): {raw}"
+    return DeliveryStatus.UNKNOWN, f"مقدار وضعیت شناخته‌نشده: {raw}"
+
+
 def to_smsir_mobile(raw: str) -> str:
     """نرمال‌سازی شمارهٔ موبایل ایران به فرمت پنل SMS.ir (``09XXXXXXXXX``).
 
@@ -207,6 +274,34 @@ class SmsIrAdapter(MessagingAdapter, BaseHttpAdapter):
             return False, f"کلید معتبر نیست؛ پاسخ پنل: {body.get('message') or body}"
         credit = _extract_credit(body)
         return True, f"کلید SMS.ir معتبر است (اعتبار پنل: {credit})"
+
+    # ------------------------------------------------------- delivery report
+
+    async def report_message(self, message_id: str) -> dict[str, Any]:
+        """گزارش وضعیت یک پیام ارسال‌شده — GET /v1/send/{message_id}/.
+
+        قرارداد «رسمی» از پکیج مرجع IPeCompany/SmsPanelV2.Python
+        (``report_message``): GET با هدر X-API-KEY؛ پاسخ JSON با
+        ``status``/``data``. شکل دقیقِ فیلدهای وضعیت در پکیج رسمی parse
+        نمی‌شود؛ ``classify_delivery`` پس defensive است و مقدار ناشناخته
+        هرگز به FAILED قطعی ترجمه نمی‌شود.
+        """
+        try:
+            return await self._get(f"v1/send/{message_id}/")
+        except TransientSendError as exc:
+            # 429/timeout گزارش را می‌کشد — گزارشِ بعدی چرخهٔ reconcile می‌گیرد.
+            raise DeliveryProbeError(
+                f"smsir_report_transient:{exc.code}", str(exc)
+            ) from exc
+        except _HttpError as exc:
+            if exc.status_code == 404:
+                # شناسهٔ پیام ناشناخته/گزارش پاک‌شده — قطعی؛ دیگر پرسیده نشود.
+                raise DeliveryProbeError(
+                    "smsir_report_not_found", f"گزارش پیام {message_id} یافت نشد (404)."
+                ) from exc
+            raise DeliveryProbeError(
+                f"smsir_report_http_{exc.status_code}", str(exc)
+            ) from exc
 
     # ---------------------------------------------------------------- helpers
 

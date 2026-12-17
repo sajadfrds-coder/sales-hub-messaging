@@ -78,29 +78,36 @@ def decide_target_status(item_statuses: list[str]) -> str:
 
 
 # ------------------------------------------------------------------------------
-# سینک «سابقهٔ بله» در پروندهٔ مشتری پیام‌گستر (crm_activity_sync)
+# سینک «سابقهٔ بله و پیامک» در پروندهٔ مشتری پیام‌گستر (crm_activity_sync)
 # ------------------------------------------------------------------------------
 
-#: خانوادهٔ کانال‌های بله — تنها خانواده‌ای که مجاز به سینک سابقه است.
-#: ⭐ خواستهٔ کاربر: «فقط و فقط بله» — گاردِ سخت در کد؛ حتی اگر پیکربندی
-#: کانال دیگری (ایتا/روبیکا/تلگرام/SMS) را فهرست کند، سینک نمی‌شود.
-BALE_FAMILY_SYNC_CHANNELS: frozenset[str] = frozenset({"bale", "bale_safir"})
+#: کانال‌های مجاز سینک سابقه — خانوادهٔ بله + پیامک (SMS.ir).
+#: ⭐ خواستهٔ کاربر (آپدیت سنگین دوم): «ربات بله + پیام‌گستر + اسمس» — پس
+#: علاوه بر بله/سفیر، کانال پیامک GSM (smsir) هم مجاز شد. ایتا/روبیکا/تلگرام
+#: هنوز هرگز عبور نمی‌کنند حتی اگر در پیکربندی فهرست شوند.
+SYNC_ALLOWED_CHANNELS: frozenset[str] = frozenset({"bale", "bale_safir", "smsir"})
 
-#: پیش‌فرضِ سینک: فقط کانال پیام‌رسان بله (گفتگوی دوطرفهٔ واقعی).
-DEFAULT_SYNC_CHANNELS: frozenset[str] = frozenset({"bale"})
+#: پیش‌فرض سینک: بله + سفیر + پیامک SMS.ir (همهٔ مسیرهای تماس با مشتری).
+DEFAULT_SYNC_CHANNELS: frozenset[str] = frozenset({"bale", "bale_safir", "smsir"})
+
+#: کانال‌هایی که «وضعیت قطعی» را با reconcile گزارش تحویل می‌گیرند — برای
+#: این‌ها ردیف UNKNOWN فوراً سابقهٔ قطعی نمی‌گیرد؛ reconcile نتیجهٔ واقعی
+#: را از API رسمی می‌پرسد و در نقطهٔ قطعی، سابقهٔ درست ساخته می‌شود
+#: (در غیر این صورت سابقهٔ UNKNOWN در پرونده می‌نشست و هیچ هرگز اصلاح نمی‌شد).
+RECONCILED_SYNC_CHANNELS: frozenset[str] = frozenset({"smsir"})
 
 
 def gate_sync_channels(requested: str | list[str] | None) -> frozenset[str]:
-    """فهرست کانال‌های درخواستی × خانوادهٔ بله — گاردِ «فقط و فقط بله».
+    """فهرست کانال‌های درخواستی × خانوادهٔ مجاز — گاردِ کانال‌های سینک.
 
     ورودی رشتهٔ کاما-جداشده (پیکربندی) یا لیست؛ خروجی فقط عضوهای معتبرِ
-    خانوادهٔ بله. هیچ کانال دیگری هرگز عبور نمی‌کند.
+    خانوادهٔ مجاز (بله/سفیر/پیامک). هیچ کانال دیگری هرگز عبور نمی‌کند.
     """
     if not requested:
         return DEFAULT_SYNC_CHANNELS
     parts = requested.split(",") if isinstance(requested, str) else list(requested)
     allowed = {p.strip().lower() for p in parts if p and p.strip()}
-    return frozenset(allowed & BALE_FAMILY_SYNC_CHANNELS) or DEFAULT_SYNC_CHANNELS
+    return frozenset(allowed & SYNC_ALLOWED_CHANNELS) or DEFAULT_SYNC_CHANNELS
 
 
 def crm_activity_payload(
@@ -221,6 +228,24 @@ async def enqueue_inbound_activity(
             idempotency_key=f"inbound:{tenant_id}:{platform}:{update_key}",
             crm_identity_id=contact["crm_identity_id"],
             payload=payload,
+        )
+
+
+async def find_contact_id(
+    pool: asyncpg.Pool, tenant_id: str, platform: str, handle: str
+) -> str | None:
+    """شناسهٔ مخاطب با handle خام (بدون قید رضایت — برای دستورهای ربات مثل
+    /stop که باید قبل از هر گیتِ رضایتی پردازش شوند)."""
+    handle_hash = security.lookup_hash(handle)
+    async with pool.acquire() as conn:
+        return await conn.fetchval(
+            """
+            SELECT id FROM customer_messenger_contacts
+            WHERE tenant_id=$1 AND platform=$2 AND handle_hash=$3
+            """,
+            tenant_id,
+            platform,
+            handle_hash,
         )
 
 
@@ -812,10 +837,25 @@ async def _maybe_create_crm_sync(
         target_status,
     )
 
-    # ⭐ درج «سابقهٔ بله» در صف CRM — فقط خانوادهٔ بله (گاردِ «فقط و فقط بله»)
-    # و فقط نتیجهٔ قطعی/نامشخص (COMPLETED/UNKNOWN). FAILED سابقه نمی‌گیرد
-    # (پیام نرفته) و CANCELLED هم (لغو رضایت/dedup — تاریخچهٔ کاذب ممنوع).
-    if info["platform"] in sync_channels and target_status in ("COMPLETED", "UNKNOWN"):
+    # ⭐ درج «سابقهٔ بله/پیامک» در صف CRM — فقط کانال‌های مجاز و فقط نتیجهٔ
+    # قطعی/نامشخص (COMPLETED/UNKNOWN). FAILED سابقه نمی‌گیرد (پیام نرفته) و
+    # CANCELLED هم (لغو رضایت/dedup — تاریخچهٔ کاذب ممنوع).
+    #
+    # ⭐ استثنای reconcile (آپدیت سنگین دوم): برای کانال‌هایی که وضعیت واقعی
+    # تحویلشان قابل استعلام است (smsir)، «UNKNOWN» فوراً سابقه نمی‌گیرد —
+    # چون سابقهٔ UNKNOWN در پروندهٔ مشتری می‌نشست و هیچ هرگز اصلاح نمی‌شد.
+    # reconcile نتایج UNKNOWN را با گزارش تحویل رسمی به ACCEPTED/FAILED
+    # می‌رساند → finalize دوباره این تابع را صدا می‌زند و سابقهٔ «درست» ساخته
+    # می‌شود. کانال‌های بله/سفیر API وضعیت ندارند → سابقهٔ UNKNOWN با هشدار
+    # (رفتار قبلی).
+    if (
+        info["platform"] in sync_channels
+        and target_status in ("COMPLETED", "UNKNOWN")
+        and not (
+            target_status == "UNKNOWN"
+            and info["platform"] in RECONCILED_SYNC_CHANNELS
+        )
+    ):
         identity = info["contact_identity"] or info["request_identity"]
         if identity:
             await enqueue_crm_sync_row(

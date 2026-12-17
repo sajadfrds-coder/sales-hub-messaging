@@ -157,6 +157,56 @@ async def _cmd_crm_backfill(args: argparse.Namespace) -> None:
         await pool.close()
 
 
+async def _cmd_sms_reconcile(args: argparse.Namespace) -> None:
+    """Reconcile وضعیت تحویل پیامک — بستن حلقهٔ UNKNOWN با گزارش رسمی SMS.ir."""
+    import sales_hub_messaging.db as db_mod
+    from sales_hub_messaging.adapters import build_adapters
+    from sales_hub_messaging.domain.enums import Channel
+    from sales_hub_messaging.sending import outbox, reconcile
+
+    settings = Settings()
+    pool = await db_mod.create_pool(settings.database)
+    adapters = build_adapters(settings)
+    if Channel.SMSIR not in adapters:
+        print(
+            "آداپتور SMS.ir پیکربندی نشده است (SHM_SMSIR__API_KEY و SHM_SMSIR__LINE_NUMBER).",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    sync_channels = outbox.gate_sync_channels(settings.crm.sync_channels)
+    try:
+        if args.once:
+            summary = await reconcile.reconcile_sms_delivery(
+                pool,
+                adapters,
+                sync_channels=sync_channels,
+                horizon_h=args.horizon_h,
+                batch_limit=args.batch,
+            )
+            print(json.dumps(summary, ensure_ascii=False))
+        else:
+            await reconcile.run_forever(
+                pool,
+                adapters,
+                interval_s=args.interval_s,
+                horizon_h=args.horizon_h,
+                batch_limit=args.batch,
+            )
+    except KeyboardInterrupt:
+        pass
+    finally:
+        await adapter_close(adapters, Channel.SMSIR)
+        await pool.close()
+
+
+async def adapter_close(adapters: dict, channel) -> None:
+    adapter = adapters.get(channel)
+    if adapter is not None:
+        # best-effort — بستن نباید خروج CLI را بشکند
+        with contextlib.suppress(Exception):
+            await adapter.close()
+
+
 async def _cmd_reaper(_args: argparse.Namespace) -> None:
     import sales_hub_messaging.db as db_mod
     from sales_hub_messaging.sending.reaper import sweep, sweep_crm_sync
@@ -348,6 +398,25 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-starts", action="store_true", help="رخدادهای استارت را سابقه نکن"
     )
     p.set_defaults(func=_cmd_crm_backfill)
+
+    p = sub.add_parser(
+        "sms-reconcile",
+        help="Reconcile وضعیت تحویل پیامک — UNKNOWNهای SMS.ir با گزارش رسمی قطعی می‌شوند",
+    )
+    p.add_argument(
+        "--once", action="store_true",
+        help="یک چرخهٔ واحد (برای cron/systemd) — پیش‌فرض: حلقهٔ daemon",
+    )
+    p.add_argument(
+        "--interval-s", type=float, default=120.0,
+        help="فاصلهٔ چرخه‌ها در حالت daemon (پیش‌فرض ۱۲۰ ثانیه)",
+    )
+    p.add_argument(
+        "--horizon-h", type=int, default=48,
+        help="افق استعلام: UNKNOWNهای قدیمی‌تر از این دیگر پرسیده نمی‌شوند (پیش‌فرض ۴۸ ساعت)",
+    )
+    p.add_argument("--batch", type=int, default=100, help="سقف هر چرخه (پیش‌فرض ۱۰۰)")
+    p.set_defaults(func=_cmd_sms_reconcile)
 
     p = sub.add_parser("reaper", help="جاروی صف (worker_lost / consent_revoked)")
     p.set_defaults(func=_cmd_reaper)
