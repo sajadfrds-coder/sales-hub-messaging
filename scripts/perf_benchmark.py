@@ -81,7 +81,7 @@ def bench_config_summary() -> dict:
     """خلاصهٔ پیکربندی نهایی."""
     from sales_hub_messaging.config import Settings
 
-    s = Settings()
+    s = Settings(api={"api_rate_limit_rps": 0, "view_cache_enabled": False})
     return {
         "scenario": "Final config (defaults)",
         "worker.batch_size": s.worker.batch_size,

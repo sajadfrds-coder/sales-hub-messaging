@@ -238,6 +238,18 @@ class ApiSettings(BaseModel):
     webhook_rate_limit_burst: int = 60
     # ⭐ بک‌اند توزیع‌شده: اگر تنظیم شود، rate limiter از Redis (atomیک Lua) استفاده
     # می‌کند تا چند نمونه پشت LB یک سقف مشترک داشته باشند. خالی → در-فرایندی.
+    # ⭐ دور ۱۵: rate limit سطح API per-tenant — پاسخ 429 قراردادی + Retry-After.
+    # مسیرهای مدیریتی (توکن داخلی) عمداً محدود نمی‌شوند تا عملیات قفل نشود. 0 = خاموش.
+    api_rate_limit_rps: int = 50
+    api_rate_limit_burst: int = 100
+    # ⭐ دور ۱۵: کش خواندنِ نمای درخواست ارسال (polling مکرر کلاینت‌ها).
+    # مرز عدم‌تازگی = TTL؛ مسیرهای تغییردهندهٔ درون همین فرایند invalidate می‌کنند.
+    view_cache_enabled: bool = True
+    view_cache_ttl_s: float = 2.0
+    view_cache_maxsize: int = 256
+    # ⭐ دور ۱۵: explorer مستندات (OpenAPI/Swagger) فقط برای مدیر — گیت توکن.
+    # docs_url/redoc_url خاموش می‌مانند تا نسخهٔ بدون‌گیت از بیرون دیده نشود.
+    docs_explorer_enabled: bool = True
     rate_limit_redis_url: str = ""
     # ⭐ دستورهای ربات بله (آپدیت سنگین دوم):
     # /stop|لغو → لغو رضایت + لغو ارسال‌های در صف (بدون پیام پاسخ — compliance).

@@ -1712,7 +1712,7 @@ def test_api_middleware_and_readyz() -> None:
     src = inspect.getsource(RequestContextMiddleware)
     assert "x-request-id" in src and "unmatched" in src
     assert "API_REQUEST_DURATION" in src
-    assert _package_version() == "1.1.0"  # نسخهٔ پویا از pyproject نصب‌شده
+    assert _package_version() == "1.4.0"  # ⭐ دور ۱۵: pyproject مخزن (نه metadata کهنه)
 
 
 def test_metrics_v2_wiring() -> None:
@@ -1783,7 +1783,7 @@ def test_release_pipeline() -> None:
     import tomllib as _tl
 
     pyproject = _tl.loads(_pl.Path("pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "1.3.0"
+    assert pyproject["project"]["version"] == "1.4.0"
     envx = _pl.Path(".env.example").read_text(encoding="utf-8")
     assert "SHM_LOG_JSON" in envx and "SHM_LOG_LEVEL" in envx
     assert "## [1.1.0]" in _pl.Path("CHANGELOG.md").read_text(encoding="utf-8")
@@ -1885,7 +1885,7 @@ def test_version_1_2_0() -> None:
 
     pyproject = _tl.loads(_pl.Path("pyproject.toml").read_text(encoding="utf-8"))
     v = pyproject["project"]["version"]
-    assert re.fullmatch(r"\d+\.\d+\.\d+", v) and v == "1.3.0"
+    assert re.fullmatch(r"\d+\.\d+\.\d+", v) and v == "1.4.0"
 
 
 
@@ -1977,7 +1977,282 @@ def test_bug_ledger_and_version_1_3_0() -> None:
     for marker in ("## Fixed", "Accepted-with-evidence", "گیت دائمی"):
         assert marker in led
     pyproject = _tl.loads(_pl3.Path("pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "1.3.0"
+    assert pyproject["project"]["version"] == "1.4.0"
+
+
+
+def test_ttl_cache_unit() -> None:
+    """⭐ دور ۱۵: کش TTL+LRU — hit/miss/expired/evict + singleflight."""
+    import asyncio as _aio
+    import time as _t
+
+    from sales_hub_messaging.ttl_cache import TTLCache
+
+    c = TTLCache("t", ttl_s=0.05, maxsize=2)
+    assert c.get("k") is None  # miss
+    c.set("k", 1)
+    assert c.get("k") == 1  # hit
+    _t.sleep(0.06)
+    assert c.get("k") is None  # expired
+    c.set("a", 1)
+    c.set("b", 2)
+    c.set("c", 3)  # maxsize=2 → a (کهن‌ترین) اخراج
+    assert c.get("a") is None and c.get("b") == 2 and c.get("c") == 3
+    assert c.invalidate("a") is False and c.invalidate("b") is True
+
+    # singleflight: ۸ فراخوان هم‌زمان → فقط یک بار loader
+    c2 = TTLCache("s", ttl_s=5.0)
+    calls = 0
+
+    async def _loader() -> str:
+        nonlocal calls
+        calls += 1
+        await _aio.sleep(0.02)
+        return "v"
+
+    async def _main() -> list[str]:
+        return list(
+            await _aio.gather(
+                *[c2.get_or_load("k", _loader) for _ in range(8)],
+                return_exceptions=True,
+            )
+        )
+
+    vals = _aio.run(_main())
+    assert calls == 1 and all(v == "v" for v in vals)
+    assert c2.invalidate("k") is True and c2.get("k") is None
+
+
+def test_api_rate_limit_429() -> None:
+    """⭐ دور ۱۵: سقف نرخ سطح API → 429 قراردادی + Retry-After."""
+    import os as _os
+
+    _os.environ.setdefault("SHM_API__ALLOW_NO_AUTH", "true")
+    from fastapi.testclient import TestClient
+
+    import sales_hub_messaging.db as _shm_db
+    from sales_hub_messaging.api.app import build_app
+    from sales_hub_messaging.config import Settings
+
+    class _FakePool:
+        async def execute(self, *a, **kw): return "OK"
+
+        async def fetchval(self, *a, **kw): return 0
+
+        async def fetchrow(self, *a, **kw): return None
+
+        async def fetch(self, *a, **kw): return []
+
+        async def close(self): pass
+
+    async def _fp(_s):
+        return _FakePool()
+
+    _shm_db.create_pool = _fp  # type: ignore[attr-defined]
+    app = build_app(Settings(api={"api_rate_limit_rps": 1, "api_rate_limit_burst": 1}))
+    with TestClient(app) as c:
+        r1 = c.post(
+            "/api/v1/send-requests",
+            headers={"Idempotency-Key": "rl1"},
+            json={"targets": [{}]},
+        )
+        assert r1.status_code == 422  # توکن اول مصرف شد؛ خطای بدنه (نه 429)
+        r2 = c.post(
+            "/api/v1/send-requests",
+            headers={"Idempotency-Key": "rl2"},
+            json={"targets": [{}]},
+        )
+        assert r2.status_code == 429
+        b = r2.json()
+        assert b["ok"] is False and b["error"]["code"] == "rate_limited"
+        assert "Retry-After" in r2.headers and int(r2.headers["Retry-After"]) >= 1
+
+
+def test_api_rate_limit_disabled() -> None:
+    """⭐ دور ۱۵: rps=0 → بدون محدودیت (سازگاری legacy)."""
+    import os as _os
+
+    _os.environ.setdefault("SHM_API__ALLOW_NO_AUTH", "true")
+    from fastapi.testclient import TestClient
+
+    import sales_hub_messaging.db as _shm_db
+    from sales_hub_messaging.api.app import build_app
+    from sales_hub_messaging.config import Settings
+
+    class _FakePool:
+        async def execute(self, *a, **kw): return "OK"
+
+        async def fetchval(self, *a, **kw): return 0
+
+        async def fetchrow(self, *a, **kw): return None
+
+        async def fetch(self, *a, **kw): return []
+
+        async def close(self): pass
+
+    async def _fp(_s):
+        return _FakePool()
+
+    _shm_db.create_pool = _fp  # type: ignore[attr-defined]
+    with TestClient(build_app(Settings(api={"api_rate_limit_rps": 0}))) as c:
+        for i in range(5):
+            r = c.post(
+                "/api/v1/send-requests",
+                headers={"Idempotency-Key": f"nd{i}"},
+                json={"targets": [{}]},
+            )
+            assert r.status_code == 422, f"req#{i} → {r.status_code}"
+
+
+def test_openapi_docs_gated() -> None:
+    """⭐ دور ۱۵: explorer فقط برای مدیر — 401 بدون توکن، 200 با توکن."""
+    from fastapi.testclient import TestClient
+
+    import sales_hub_messaging.db as _shm_db
+    from sales_hub_messaging.api.app import build_app
+    from sales_hub_messaging.config import Settings
+
+    class _FakePool:
+        async def execute(self, *a, **kw): return "OK"
+
+        async def fetchval(self, *a, **kw): return 0
+
+        async def fetchrow(self, *a, **kw): return None
+
+        async def fetch(self, *a, **kw): return []
+
+        async def close(self): pass
+
+    async def _fp(_s):
+        return _FakePool()
+
+    _shm_db.create_pool = _fp  # type: ignore[attr-defined]
+    app = build_app(Settings(api={"internal_token": "sec1"}))
+    with TestClient(app) as c:
+        r401 = c.get("/openapi.json")
+        assert r401.status_code == 401
+        r200 = c.get("/openapi.json", headers={"X-Internal-Token": "sec1"})
+        assert r200.status_code == 200
+        schema = r200.json()
+        assert "/api/v1/send-requests" in schema["paths"]
+        assert "/openapi.json" not in schema["paths"]  # خودش ungated فهرست نمی‌شود
+        rq = c.get("/openapi.json", params={"token": "sec1"})
+        assert rq.status_code == 200  # مسیر مرورگر برای /docs
+        d401 = c.get("/docs", params={"token": "wrong"})
+        assert d401.status_code == 401
+        d200 = c.get("/docs", params={"token": "sec1"})
+        assert d200.status_code == 200 and "swagger-ui" in d200.text
+
+
+def test_security_headers() -> None:
+    """⭐ دور ۱۵: هدرهای امنیتی روی همهٔ پاسخ‌ها (حتی 404)."""
+    import os as _os
+
+    _os.environ.setdefault("SHM_API__ALLOW_NO_AUTH", "true")
+    from fastapi.testclient import TestClient
+
+    import sales_hub_messaging.db as _shm_db
+    from sales_hub_messaging.api.app import build_app
+    from sales_hub_messaging.config import Settings
+
+    class _FakePool:
+        async def execute(self, *a, **kw): return "OK"
+
+        async def fetchval(self, *a, **kw): return 0
+
+        async def fetchrow(self, *a, **kw): return None
+
+        async def fetch(self, *a, **kw): return []
+
+        async def close(self): pass
+
+    async def _fp(_s):
+        return _FakePool()
+
+    _shm_db.create_pool = _fp  # type: ignore[attr-defined]
+    with TestClient(build_app(Settings())) as c:
+        r = c.get("/no-such-route")
+        assert r.headers.get("x-content-type-options") == "nosniff"
+        assert r.headers.get("referrer-policy") == "no-referrer"
+        assert r.headers.get("cache-control") == "no-store"
+
+
+def test_view_cache_stale_within_ttl() -> None:
+    """⭐ دور ۱۵: کش نما — خوانش دوم از کش (کهنگی ≤ TTL) و 404 کش نمی‌شود."""
+    from types import SimpleNamespace
+
+    from sales_hub_messaging.api.app import _view_or_404
+    from sales_hub_messaging.ttl_cache import TTLCache
+
+    pool_calls = {"n": 0}
+
+    # fetchrow بر اساس شناسهٔ درخواست
+    class _Pool2:
+        def __init__(self) -> None:
+            self.rows: dict[str, dict | None] = {}
+
+        def acquire(self):
+            return self
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def fetchrow(self, _q, request_id):
+            return self.rows.get(request_id)
+
+        async def fetch(self, *a, **kw):
+            return []
+
+    from datetime import datetime, timezone as _tz
+    _now = datetime.now(_tz.utc)
+    pool = _Pool2()
+    pool.rows["r1"] = {"id": "r1", "status": "QUEUED", "created_at": _now}
+    app_stub = SimpleNamespace(
+        state=SimpleNamespace(view_cache=TTLCache("t", ttl_s=5.0, maxsize=8), pool=pool)
+    )
+    v1 = v2 = v3 = None
+    import asyncio as _aio
+
+    async def _main():
+        v1 = await _view_or_404(app_stub, "r1")
+        pool.rows["r1"] = {"id": "r1", "status": "SENT", "created_at": None}  # تغییر زیرین
+        v2 = await _view_or_404(app_stub, "r1")  # از کش → همان QUEUED
+        from fastapi import HTTPException as _HTTPException
+        try:
+            await _view_or_404(app_stub, "rX")  # 404 — نباید کش شود
+            notfound = False
+        except _HTTPException:
+            notfound = True
+        pool.rows["rZ"] = {"id": "rZ", "status": "CONFIRMED", "created_at": _now}
+        v3 = await _view_or_404(app_stub, "rZ")  # بعد از 404، خوانش عادی سالم
+        return v1, v2, notfound, v3
+
+    v1, v2, notfound, v3 = _aio.run(_main())
+    assert v1["status"] == "QUEUED" and v2["status"] == "QUEUED"
+    assert notfound is True
+    assert v3["status"] == "CONFIRMED"
+
+
+def test_version_and_upgrade_surface_1_4_0() -> None:
+    """⭐ دور ۱۵: نسخهٔ 1.4.0 + سطح اپگرید (config/app/چنج‌لاگ)."""
+    import pathlib as _pl
+    import tomllib as _tl
+
+    pyproject = _tl.loads(_pl.Path("pyproject.toml").read_text(encoding="utf-8"))
+    assert pyproject["project"]["version"] == "1.4.0"
+    cl = _pl.Path("CHANGELOG.md").read_text(encoding="utf-8")
+    assert "## [1.4.0]" in cl and "اپگرید سنگین" in cl
+    cfg = _pl.Path("src/sales_hub_messaging/config.py").read_text(encoding="utf-8")
+    for field in ("api_rate_limit_rps", "api_rate_limit_burst",
+                  "view_cache_enabled", "view_cache_ttl_s", "docs_explorer_enabled"):
+        assert field in cfg
+    app_src = _pl.Path("src/sales_hub_messaging/api/app.py").read_text(encoding="utf-8")
+    for marker in ("_api_rate_gate", "SecurityHeadersMiddleware", "/openapi.json", "/docs"):
+        assert marker in app_src
+    assert _pl.Path("src/sales_hub_messaging/ttl_cache.py").exists()
 
 
 if __name__ == "__main__":
@@ -2084,4 +2359,12 @@ if __name__ == "__main__":
     test("422 platform no exception leak", test_422_platform_no_exception_leak)
     test("bug hunter gate clean", test_bug_hunter_gate_clean)
     test("bug ledger + version 1.3.0", test_bug_ledger_and_version_1_3_0)
+    # ---- round-15: heavy upgrade v1.4.0 ----
+    test("ttl cache unit (LRU+singleflight)", test_ttl_cache_unit)
+    test("api rate limit 429 + Retry-After", test_api_rate_limit_429)
+    test("api rate limit disabled (rps=0)", test_api_rate_limit_disabled)
+    test("openapi/docs gated (admin)", test_openapi_docs_gated)
+    test("security headers on all responses", test_security_headers)
+    test("view cache stale within TTL", test_view_cache_stale_within_ttl)
+    test("version 1.4.0 + upgrade surface", test_version_and_upgrade_surface_1_4_0)
     print("\n=== ALL TESTS PASSED ===")

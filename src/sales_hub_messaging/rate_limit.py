@@ -60,6 +60,18 @@ class InProcessTokenBucket:
             self._tokens[key] = (tokens, now)
             return False
 
+    def retry_after(self, key: str) -> float:
+        """⭐ دور ۱۵: ثانیه تا آماده‌شدن توکن بعدی — برای هدر Retry-After پاسخ 429.
+
+        خوانش best-effort بدون قفل (فقط اطلاع‌رسانی، نه تضمین اتمیک).
+        """
+        if self._rate <= 0:
+            return 0.0
+        tokens, _ts = self._tokens.get(key, (self._capacity, time.monotonic()))
+        if tokens >= 1.0:
+            return 0.0
+        return max(0.0, (1.0 - tokens) / self._rate)
+
 
 # --------------------------------------------------------------------- redis
 

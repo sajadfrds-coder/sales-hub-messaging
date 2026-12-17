@@ -97,6 +97,18 @@ WEBHOOK_RATE_LIMITED = Counter(
     "تعداد درخواست وب‌هوک ردشده به‌خاطر rate limit",
 ) if _ENABLED else Counter()  # type: ignore[call-arg]
 
+TTL_CACHE_OPS = Counter(
+    f"{_NAMESPACE}_ttl_cache_ops_total",
+    "عملیات کش TTL بر اساس نام کش و نتیجه (hit/miss/expired/evicted/coalesced)",
+    ["cache", "result"],
+) if _ENABLED else Counter()  # type: ignore[call-arg]
+
+API_RATE_LIMITED = Counter(
+    f"{_NAMESPACE}_api_rate_limited_total",
+    "درخواست‌های API ردشده به‌خاطر rate limit سطح مستأجر (پیشوند شناسه)",
+    ["tenant"],
+) if _ENABLED else Counter()  # type: ignore[call-arg]
+
 CRM_NOTE_WRITE = Counter(
     f"{_NAMESPACE}_crm_note_write_total",
     "ثبت یادداشت CRM بر اساس نتیجه (created/dedup_skipped/error)",

@@ -4,6 +4,43 @@
 قالب بر پایهٔ [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) و
 نسخه‌بندی [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] — 2026-12-17
+
+دور ۱۵: **اپگرید سنگین** — پنج لایهٔ تازه روی هستهٔ ثابت‌شدهٔ دورهای ۱–۱۴.
+
+### Added
+
+- **کش TTL+LRU با singleflight** (`src/sales_hub_messaging/ttl_cache.py`):
+  TTL per-entry مونوتونیک، LRU eviction، ۸ فراخوان هم‌زمان = یک بار loader؛
+  متریک `shm_ttl_cache_ops_total{cache,result}`. سیم‌کشی شده به نمای درخواست
+  ارسال (`GET /send-requests/{id}`) برای polling مکرر کلاینت‌ها — کهنگی ≤
+  `view_cache_ttl_s` (پیش‌فرض ۲s، خاموش‌شدنی)، invalidate صریح روی confirm،
+  404 کش نمی‌شود.
+- **Rate limit سطح API per-tenant**: پاسخ **429 قراردادی** (`error.code=
+  rate_limited`) + هدر `Retry-After` (از `retry_after` جدید TokenBucket) +
+  شمارندهٔ `shm_api_rate_limited_total{tenant}`. مسیرهای مدیریتی عمداً
+  محدود نمی‌شوند؛ `api_rate_limit_rps=0` خاموش (سازگاری legacy). پیش‌فرض
+  ۵۰ rps / burst ۱۰۰.
+- **Explorer مستندات گیت‌شده**: `/openapi.json` + `/docs` (Swagger UI) فقط
+  برای مدیر — هدر `X-Internal-Token` یا توکن query برای مرورگر.
+- **هدرهای امنیتی پایه** روی همهٔ پاسخ‌ها: `X-Content-Type-Options: nosniff`،
+  `Referrer-Policy: no-referrer`، `Cache-Control: no-store`.
+
+### Fixed (کشف‌شده در همین دور)
+
+- **نشت OpenAPI سراسری**: `docs_url=None` فقط UI را می‌بست؛ `/openapi.json`
+  پیش‌فرض FastAPI **بدون احراز هویت** نقشهٔ کامل نقاط پایانی را لو می‌داد →
+  `openapi_url=None`؛ تنها ارائه‌دهنده حالا روت گیت‌شدهٔ مدیر است.
+- **نسخهٔ گزارش‌شدهٔ API کهنه بود**: `_package_version` metadata پکیج نصب‌شده
+  را می‌خواند (اینجا: 1.1.0 قدیمی) → حالا pyproject مخزن منبع حقیقت است،
+  metadata فقط fallback.
+- مجوز اجرای `scripts/backup.sh`/`restore.sh` بازگردانده شد (x-bit).
+
+### Tests
+
+۷ تست جدید دور-۱۵ (مجموع: ۹۸ پاس): واحد کش، 429+Retry-After، خاموشی limiter،
+گیت explorer، هدرهای امنیتی، کهنگی کش، سطح اپگرید.
+
 ## [1.3.0] — 2026-12-17
 
 دور ۱۴: شکار باگ با شکارچی AST (پاسخ به «خودت باید پیدا کنی») — ۳۰ یافتهٔ خام

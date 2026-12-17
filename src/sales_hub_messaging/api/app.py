@@ -21,7 +21,8 @@ from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Response, status
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.openapi.utils import get_openapi
+from fastapi.responses import HTMLResponse, JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from sales_hub_messaging import metrics as _metrics
@@ -32,8 +33,10 @@ from sales_hub_messaging.config import Settings
 from sales_hub_messaging.crm_sync import backfill
 from sales_hub_messaging.domain.enums import Channel, ConsentEventType
 from sales_hub_messaging.logging_json import request_id_var
+from sales_hub_messaging.rate_limit import InProcessTokenBucket
 from sales_hub_messaging.sending import campaign, outbox
 from sales_hub_messaging.tenancy.store import SYSTEM_TENANT_ID, TenantNotFound, authenticate_api_key
+from sales_hub_messaging.ttl_cache import TTLCache
 
 logger = logging.getLogger(__name__)
 
@@ -91,7 +94,21 @@ def _error_body(
 
 
 def _package_version() -> str:
-    """نسخهٔ پکیج نصب‌شده — منبع واحد حقیقت: pyproject (دور ۱۲)."""
+    """نسخهٔ محصول — منبع حقیقت: pyproject.toml مخزن (⭐ دور ۱۵ رفع).
+
+    ⚠ باگ قبلی: metadata پکیج نصب‌شده خوانده می‌شد؛ در استقرارهایی که پکیج
+    نصب‌شده از مخزن قدیمی‌تر بود (اینجا: 1.1.0)، API نسخهٔ غلط گزارش می‌داد.
+    حالا pyproject اول؛ metadata فقط fallback وقتی مخزن در دسترس نیست.
+    """
+    try:
+        import tomllib as _tl
+
+        text = Path("pyproject.toml").read_text(encoding="utf-8")
+        version = _tl.loads(text)["project"]["version"]
+        if isinstance(version, str) and version:
+            return version
+    except (FileNotFoundError, KeyError, OSError):
+        pass
     try:
         return _pkg_version("sales-hub-messaging")
     except PackageNotFoundError:
@@ -109,6 +126,37 @@ def _scope_header(scope: dict[str, Any], name: bytes) -> str | None:
         if key == name:
             return value.decode("latin-1")
     return None
+
+
+class SecurityHeadersMiddleware:
+    """⭐ دور ۱۵: هدرهای امنیتی پایه روی همهٔ پاسخ‌های HTTP.
+
+    * ``X-Content-Type-Options: nosniff`` — جلوگیری از MIME-sniffing.
+    * ``Referrer-Policy: no-referrer`` — نشت URL (که راز وب‌هوک در مسیر دارد)
+      به سایت‌های بیرونی ممنوع.
+    * ``Cache-Control: no-store`` — پاسخ API (حاوی دادهٔ مشتری) کش‌شدنی نیست.
+    """
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def send_with_headers(message: dict[str, Any]) -> None:
+            if message["type"] == "http.response.start":
+                headers = list(message.setdefault("headers", []))
+                headers += [
+                    (b"x-content-type-options", b"nosniff"),
+                    (b"referrer-policy", b"no-referrer"),
+                    (b"cache-control", b"no-store"),
+                ]
+                message["headers"] = headers
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)
 
 
 class RequestContextMiddleware:
@@ -197,6 +245,23 @@ def build_app(settings: Settings | None = None) -> FastAPI:
         if not _token_matches(x_internal_token, settings.api.internal_token):
             raise HTTPException(status.HTTP_401_UNAUTHORIZED, "توکن داخلی نامعتبر است")
 
+    async def _api_rate_gate(key: str, tenant_label: str) -> None:
+        """⭐ دور ۱۵: سقف نرخ per-key — پاسخ 429 قراردادی + هدر Retry-After.
+
+        مسیرهای مدیریتی (توکن داخلی) عمداً از این گیت عبور می‌کنند: عملیات
+        نباید خودش را قفل کند؛ محافظت روی مسیر مستأجر/توسعه است.
+        """
+        limiter = getattr(app.state, "api_rate_limiter", None)
+        if limiter is None or await limiter.allow(key):
+            return
+        _metrics.API_RATE_LIMITED.labels(tenant=tenant_label[:8]).inc()
+        retry_s = max(1, int(limiter.retry_after(key)) + 1)
+        raise HTTPException(
+            status.HTTP_429_TOO_MANY_REQUESTS,
+            "نرخ درخواست بیش از حد مجاز است؛ کمی بعد دوباره تلاش کنید.",
+            headers={"Retry-After": str(retry_s)},
+        )
+
     async def require_requester(
         x_api_key: str | None = Header(default=None, alias="X-API-Key"),
         x_internal_token: str | None = Header(default=None, alias="X-Internal-Token"),
@@ -212,6 +277,7 @@ def build_app(settings: Settings | None = None) -> FastAPI:
                     tenant = await authenticate_api_key(app.state.pool, x_api_key)
                 except TenantNotFound as exc:
                     raise HTTPException(status.HTTP_401_UNAUTHORIZED, str(exc)) from exc
+                await _api_rate_gate(f"tenant:{tenant.id}", tenant.id)
                 return Requester(admin=False, tenant_id=tenant.id)
         if not settings.api.internal_token:
             if not _allow_no_auth(settings):
@@ -220,6 +286,7 @@ def build_app(settings: Settings | None = None) -> FastAPI:
                     "SHM_API__INTERNAL_TOKEN تنظیم نشده است؛ API غیرفعال است.",
                     headers={"Retry-After": "30"},
                 )
+            await _api_rate_gate("dev", "dev")
             return Requester(admin=True, tenant_id=SYSTEM_TENANT_ID)
         if not _token_matches(x_internal_token, settings.api.internal_token):
             raise HTTPException(status.HTTP_401_UNAUTHORIZED, "احراز هویت الزامی است")
@@ -232,10 +299,33 @@ def build_app(settings: Settings | None = None) -> FastAPI:
         version=_package_version(),
         docs_url=None,
         redoc_url=None,
+        # ⭐ دور ۱۵: schema/openapi سراسری هم خاموش — ``docs_url=None`` فقط UI را
+        # می‌بندد و ``/openapi.json`` پیش‌فرض بدون احراز هویت نقشهٔ کامل نقاط
+        # پایانی را لو می‌داد. ارائه‌دهندهٔ تنها: روت گیت‌شدهٔ مدیر پایین‌تر.
+        openapi_url=None,
     )
     app.state.settings = settings
+    # ⭐ دور ۱۵: rate limit سطح API (per-tenant) + کش نمای درخواست (polling).
+    app.state.api_rate_limiter = (
+        InProcessTokenBucket(
+            settings.api.api_rate_limit_rps, settings.api.api_rate_limit_burst
+        )
+        if settings.api.api_rate_limit_rps > 0
+        else None
+    )
+    app.state.view_cache = (
+        TTLCache(
+            "send_request_view",
+            ttl_s=settings.api.view_cache_ttl_s,
+            maxsize=settings.api.view_cache_maxsize,
+        )
+        if settings.api.view_cache_enabled
+        else None
+    )
     # ⭐ دور ۱۲: correlation ID + متریک تأخیر — خارج‌ترین لایه (روی همهٔ مسیرها).
     app.add_middleware(RequestContextMiddleware)
+    # ⭐ دور ۱۵: هدرهای امنیتی پایهٔ پاسخ‌ها.
+    app.add_middleware(SecurityHeadersMiddleware)
 
     # ⭐ دور ۱۳: هندلرهای خطای یکپارچه — 404/405 انگلیسی پیش‌فرض Starlette،
     # شکل پیش‌فرض 422 فست‌اپی و نشت متن استثنا در 500 همه به یک قرارداد
@@ -509,6 +599,9 @@ def build_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/v1/send-requests/{request_id}/confirm", tags=["sending"])
     async def confirm(request_id: str, _: None = Depends(require_token)) -> dict[str, Any]:
         await outbox.confirm_send_request(app.state.pool, request_id)
+        view_cache = getattr(app.state, "view_cache", None)
+        if view_cache is not None:
+            view_cache.invalidate(request_id)  # ⭐ دور ۱۵: نمای تازه بعد از تغییر
         return await _view_or_404(app, request_id)
 
     @app.get("/api/v1/send-requests/{request_id}", tags=["sending"])
@@ -764,6 +857,52 @@ def build_app(settings: Settings | None = None) -> FastAPI:
     async def payload_example() -> dict[str, Any]:
         return json.loads(_EXAMPLE)
 
+    # ⭐ دور ۱۵: explorer مستندات — فقط مدیر (هدر X-Internal-Token یا توکن query
+    # برای راحتی مرورگر). docs_url/redoc_url خاموش‌اند؛ نسخهٔ ungated وجود ندارد.
+    if settings.api.docs_explorer_enabled:
+
+        async def _docs_guard(
+            token: str | None = None,
+            x_internal_token: str | None = Header(default=None, alias="X-Internal-Token"),
+        ) -> None:
+            expected = settings.api.internal_token
+            ok_header = bool(
+                expected and x_internal_token
+                and secrets.compare_digest(x_internal_token, expected)
+            )
+            ok_query = bool(expected and token and secrets.compare_digest(token, expected))
+            if not (ok_header or ok_query):
+                if not expected:
+                    raise HTTPException(
+                        503, "SHM_API__INTERNAL_TOKEN تنظیم نشده است؛ explorer غیرفعال است."
+                    )
+                raise HTTPException(401, "دسترسی به مستندات نیازمند توکن مدیر است.")
+
+        @app.get("/openapi.json", include_in_schema=False)
+        async def openapi_doc(_: None = Depends(_docs_guard)) -> JSONResponse:
+            """Schema تولیدی — فقط با توکن مدیر."""
+            return JSONResponse(
+                get_openapi(title=app.title, version=app.version, routes=app.routes)
+            )
+
+        @app.get("/docs", include_in_schema=False)
+        async def swagger_doc(
+            _: None = Depends(_docs_guard), token: str | None = None
+        ) -> HTMLResponse:
+            """Swagger UI (CDN) — توکن query به /openapi.json هم پاس می‌شود."""
+            openapi_url = f"/openapi.json?token={token}" if token else "/openapi.json"
+            return HTMLResponse(
+                "<!DOCTYPE html><html><head><meta charset='utf-8'>"
+                "<title>Sales Hub Messaging — API Explorer</title>"
+                "<link rel='stylesheet' "
+                "href='https://unpkg.com/swagger-ui-dist@5/swagger-ui.css'>"
+                "</head><body><div id='swagger'></div>"
+                "<script src='https://unpkg.com/swagger-ui-dist@5/"
+                "swagger-ui-bundle.js'></script>"
+                "<script>SwaggerUIBundle({url:'" + openapi_url + "',dom_id:'#swagger'});"
+                "</script></body></html>"
+            )
+
     return app
 
 
@@ -775,9 +914,23 @@ def _allow_no_auth(settings: Settings) -> bool:
 
 
 async def _view_or_404(app: FastAPI, request_id: str) -> dict[str, Any]:
+    """نمای درخواست با کش TTL کوتاه (⭐ دور ۱۵) — مرز عدم‌تازگی = TTL.
+
+    چندفرایندی: تغییر وضعیت توسط worker در فرایند دیگر تا TTL دیده نمی‌شود؛
+    برای polling مکرر کلاینت قابل‌قبول است و با
+    ``SHM_API__VIEW_CACHE_ENABLED=false`` خاموش‌شدنی. مسیرهای تغییردهندهٔ
+    همین فرایند (confirm) صریحاً invalidate می‌کنند. خطای 404 کش نمی‌شود.
+    """
+    cache = getattr(app.state, "view_cache", None)
+    if cache is not None:
+        cached = cache.get(request_id)
+        if cached is not None:
+            return dict(cached)  # کپی سطحی — فراخوان نباید cache را تغییر دهد
     view = await outbox.get_request_view(app.state.pool, request_id)
     if view is None:
         raise HTTPException(404, "درخواست یافت نشد")
+    if cache is not None:
+        cache.set(request_id, view)
     return view
 
 
