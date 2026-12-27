@@ -2,42 +2,76 @@
 
 > این شاخه فقط برای راستی‌آزمایی مستقل است: فایل‌های کلیدی بخش ۸ از
 > مخزن محلی این‌جا کپی شده‌اند تا روی GitHub قابل بررسی باشند.
-> منبع معتبر = کامیت محلی زیر؛ این شاخه جایگزین آن نیست.
 
-## وضعیت مخزن
+## ⚠ به‌روزرسانی مهم — بازیافت sandbox (۲۰۲۶-۱۲-۲۷، همان روز)
+
+حدود یک ساعت پس از تکمیل راستی‌آزمایی زیر، sandbox محیط بازیافت شد و
+یک snapshot قدیمی‌تر بازیابی شد. نتیجه:
+
+- HEAD مخزن محلی اکنون `e6ef3c2` (بخش ۵، v1.12.0) است — درخت پاک.
+- سه کامیت آخر — بخش ۶ `d082b20`، بخش ۷ `6df7d88`، بخش ۸
+  `2050d8e` — از مخزن محلی حذف شده‌اند (حتی به‌عنوان dangling object
+  هم نیستند؛ cat-file خطا می‌دهد).
+- migrationهای ۰۱۶/۰۱۷/۰۱۸ و همهٔ فایل‌های بخش ۶/۷/۸ از درخت کاری
+  محلی دیگر موجود نیستند.
+- آنچه نجات یافت: ۱۱ کامیت v1.5.0→v1.12.0 (دور ۱۶ تا بخش ۵) روی
+  مخزن محلی سالم‌اند + همین شاخهٔ شواهد که «قبل» از بازیافت push شد.
+
+راستی‌آزمایی زیر قبل از بازیافت انجام شده و معتبر است (فایل‌ها از
+> روی همان کامیت 2050d8e خوانده و در همین شاخه push شدند).
+
+## وضعیت مخزن در زمان راستی‌آزمایی (پیش از بازیافت)
 
 | مورد | مقدار |
 | --- | --- |
 | HEAD محلی | `2050d8ed7998826ae854286e26304f89ca88d50c` (بخش ۸، v1.15.0) |
 | درخت (tree) همان کامیت | `0aa5d62b02996dbbf37642637ea5f821d25b5607` |
-| main روی GitHub | `87e01ba3a9f6851f176e37b3ccd01bb2872d863a` (v1.4.0) |
-| کامیت‌های منتظر push | ۱۴ عدد (v1.5.0 → v1.15.0؛ دور ۱۶ تا بخش ۸) |
-| تست روی همان کامیت | ۶۰۵ passed، ruff پاک، compile OK (۲۰۲۶-۱۲-۲۷) |
+| main روی GitHub | `87e01ba3a9f6851f176e37b3ccd01bb2872d863a` (v1.4.0) — ۱۴ کامیت push نشده |
+| تست روی همان کامیت | ۶۰۵ passed (ادعای کامیت: ۶۰۳)، ruff پاک، compile OK |
+
+## راستی‌آزمایی چک‌لیست ۶ موردی
+
+1. **کامیت 2050d8e وجود دارد؟** — ✅ بله، مخزن محلی (SHA کامل بالا،
+   ۱۸ فایل، +1007/-45). روی GitHub main نبود (main در v1.4.0 مانده).
+   اکنون پس از بازیافت: فقط همین شاخهٔ شواهد + این سند باقی مانده.
+2. **در main یا شاخهٔ دیگر؟** — main محلی بود؛ هرگز push نشد.
+3. **Migration 018 در نسخهٔ نهایی؟** — ✅ `migrations/018_roadmap_part8.sql`
+   با جدول `customer_link_tokens` (hash + TTL ۳۰ روز + یک‌بارمصرف)،
+   ستون `purpose` (CONVERSATION_REPLY / MARKETING_CAMPAIGN)، ستون
+   `sequence` در `crm_activity_sync`. همین فایل در این شاخه موجود است.
+4. **Welcome/Help از صف پایدار؟** — ⚠️ بخشی: `/help`، پاسخ خودکار و
+   پاسخ دکمهٔ منو از `enqueue_conversation_reply` (صف پایدار،
+   purpose=CONVERSATION_REPLY) عبور می‌کنند؛ اما **پیام Welcome هنوز
+   از مسیر adapter مستقیم می‌رود** (`_send_welcome` با idempotency-key
+   پایدار) — مغایرت با ادعای پیام کامیت «welcome/help/auto/menu از
+   send_target_items استاندارد».
+5. **تست‌ها روی همان کامیت سبز؟** — ✅ ۶۰۵ passed اجرا شد روی
+   درخت 2050d8e (پیش از بازیافت). فایل تست بخش ۸ در همین شاخه هست.
+6. **سازگاری با معماری مورد توافق؟** — ✅ اصول غیرقابل‌تغییر حفظ شد
+   (CRM فقط خواندن + BusinessNote؛ webhook هرگز مستقیم CRM نمی‌زند)؛
+   PRODUCT_ARCHITECTURE.md در همین شاخه. استثنا: مورد ۴ (welcome).
 
 ## فایل‌های این شاخه (وضعیت دقیق 2050d8e)
 
-- `migrations/018_roadmap_part8.sql` — جدول `customer_link_tokens` +
-  ستون `purpose` (CONVERSATION_REPLY / MARKETING_CAMPAIGN) +
-  ستون `sequence` در `crm_activity_sync`
-- `PRODUCT_ARCHITECTURE.md` — سند معماری محصول (فاز صفر سند نقشه‌راه)
-- `src/sales_hub_messaging/sending/conversation_reply.py` — دروازهٔ
-  «صف پایدار» پاسخ مکالمه (۱۱.۳)
-- `src/sales_hub_messaging/crm_sync/link_tokens.py` — توکن لینک
-  اختصاصی مستقل از کمپین (۵.۱)؛ idempotent، یک‌بارمصرف، TTL ۳۰ روز
-- `tests/unit/test_part8.py` — ۷ تست بخش ۸
+- `migrations/018_roadmap_part8.sql`
+- `PRODUCT_ARCHITECTURE.md`
+- `src/sales_hub_messaging/sending/conversation_reply.py`
+- `src/sales_hub_messaging/crm_sync/link_tokens.py`
+- `tests/unit/test_part8.py`
+- `COMMIT_LOG.md` — فهرست ۱۴ کامیت v1.5.0→v1.15.0
 
-## یافتهٔ راستی‌آزمایی (صادقانه)
+## push نهایی main (نیازمند PAT با scope repo)
 
-- ✅ `/help`، پاسخ خودکار و پاسخ دکمهٔ منو از `enqueue_conversation_reply`
-  (صف پایدار، purpose=CONVERSATION_REPLY) عبور می‌کنند.
-- ⚠️ **پیام Welcome هنوز از مسیر adapter مستقیم می‌رود**
-  (`_send_welcome` با idempotency-key پایدار)، نه از صف پایدار —
-  مغایرت با ادعای پیام کامیت «welcome/help/auto/menu از send_target_items
-  استاندارد». جزئیات در webhooks.py مخزن محلی.
-
-## انتقال نهایی main (نیازمند PAT با scope repo)
+۱۱ کامیت باقی‌مانده (v1.5.0→v1.12.0):
 
 ```bash
 cd sales-hub-messaging
-git push origin main   # 14 commit، fast-forward از 87e01ba
+git push origin main   # 87e01ba..e6ef3c2، fast-forward
 ```
+
+## بازسازی بخش ۶/۷/۸
+
+سه بخش آخر باید روی `e6ef3c2` دوباره پیاده شوند؛ هستهٔ بخش ۸ (migration
+018 + link_tokens + conversation_reply + سند معماری + تست‌ها) در همین
+شاخه قابل بازیابی است؛ ادغام بقیهٔ تغییرات (webhooks/outbox/onboarding/…)
+و بخش ۶/۷ کامل باید از نو نوشته شود.
