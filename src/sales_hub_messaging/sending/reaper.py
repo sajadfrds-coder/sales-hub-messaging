@@ -5,7 +5,6 @@
 """
 
 from __future__ import annotations
-
 import logging
 
 import asyncpg
@@ -24,17 +23,32 @@ async def sweep(
     # ⭐ هرودِ inbound_update_log (جدول dedup وب‌هوک) — بدون pg_cron بی‌نهایت رشد
     # می‌کرد؛ حالا در هر sweep دوره‌ای بسته‌بندی‌شده پاک می‌شود.
     pruned = await outbox.prune_inbound_update_log(pool)
-    if stuck or cancelled or pruned:
+    # ⭐ بخش ۷ (بازیابی): هرود پیام‌های معلق ناشناس (retention ۱۴ روز) +
+    # به‌روزرسانی gauge پایش معلق‌ها.
+    from sales_hub_messaging.crm_sync import pending as pending_mod
+
+    purged_pending = await pending_mod.purge_expired_pending(pool)
+    try:
+        _pending_depth = await pending_mod.count_unhandled_pending(pool)
+        _metrics.INBOUND_PENDING_DEPTH.set(_pending_depth)
+    except Exception:
+        logger.exception("reaper: شمارش معلق‌ها ناموفق")
+    if stuck or cancelled or pruned or purged_pending:
         logger.warning(
-            "reaper: unknown=%s cancelled=%s pruned_dedup=%s", stuck, cancelled, pruned
+            "reaper: unknown=%s cancelled=%s pruned_dedup=%s purged_pending=%s",
+            stuck, cancelled, pruned, purged_pending,
         )
     # ⭐ دور ۱۲: اقدامات reaper روی Prometheus — جاروی صف کورکورانه نیست.
     for _action, _count in (
-        ("unknown", stuck), ("cancelled", cancelled), ("pruned_dedup", pruned)
+        ("unknown", stuck), ("cancelled", cancelled),
+        ("pruned_dedup", pruned), ("purged_pending", purged_pending),
     ):
         if _count:
             _metrics.REAPER_SWEEP_TOTAL.labels(action=_action).inc(_count)
-    return {"unknown": stuck, "cancelled": cancelled, "pruned_dedup": pruned}
+    return {
+        "unknown": stuck, "cancelled": cancelled, "pruned_dedup": pruned,
+        "purged_pending": purged_pending,
+    }
 
 
 async def sweep_crm_sync(
