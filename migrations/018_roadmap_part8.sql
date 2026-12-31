@@ -38,7 +38,7 @@ CREATE INDEX IF NOT EXISTS ix_clt_ref_hash
 
 -- ------------------------------------------------ ۲) purpose در درخواست ارسال
 -- سند ۱۱.۲: پاسخ مکالمه باید بدون گاردهای کمپین (رضایت بازاریابی) ممکن
--- باشد؛ کمپین همان‌طور سخت‌گیر می‌ماند.
+-- باشد؛ کمپین همان‌طوری سخت‌گیر می‌ماند.
 ALTER TABLE send_requests
     ADD COLUMN IF NOT EXISTS purpose TEXT NOT NULL DEFAULT 'MARKETING_CAMPAIGN'
     CHECK (purpose IN ('MARKETING_CAMPAIGN', 'CONVERSATION_REPLY'));
